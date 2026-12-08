@@ -64,6 +64,12 @@ public sealed class MaxBuySellResponse
     [Obsolete("Use PurchasingPower")]
     public string PurchasePower => PurchasingPower is null ? string.Empty : PurchasingPower.Value.ToString(CultureInfo.InvariantCulture);
 
+    // MaxBuyQuantity/MaxSellQuantity clamp at int.MaxValue; these carry the exact 64-bit value (null or missing gives 0).
+    /// <summary><see cref="MaxBuyQuantity"/> without the int clamp.</summary>
+    public long MaxBuyQuantityLong { get; set; }
+    /// <summary><see cref="MaxSellQuantity"/> without the int clamp.</summary>
+    public long MaxSellQuantityLong { get; set; }
+
     internal static MaxBuySellResponse FromJson(JsonElement el, string symbol) => new()
     {
         AccountNo = Converter.ToStr(Converter.GetProp(el, "accountNo")),
@@ -72,6 +78,8 @@ public sealed class MaxBuySellResponse
         MaxSellQuantity = Converter.ToInt(Converter.GetProp(el, "maxSellQty")),
         MarginRatio = Converter.ToOptStr(Converter.GetProp(el, "marginRatio")),
         PurchasingPower = Converter.ToOptInt64(Converter.Pick(el, "purchasingPower", "purchasePower")),
+        MaxBuyQuantityLong = Converter.ToInt64(Converter.GetProp(el, "maxBuyQty")),
+        MaxSellQuantityLong = Converter.ToInt64(Converter.GetProp(el, "maxSellQty")),
     };
 }
 
@@ -99,12 +107,21 @@ public sealed class BatchOrderResult
     public string ErrorMessage { get; set; } = string.Empty;
     public string ClientCancelId { get; set; } = string.Empty;
 
-    internal static BatchOrderResult FromJson(JsonElement d) => new()
+    internal static BatchOrderResult FromJson(JsonElement d) => FromJson(d, strictSuccess: false);
+
+    /// <param name="strictSuccess">
+    /// False (REST): <c>success</c> read like every other flag (true, non-zero number, "true"/"1"/"yes").
+    /// True (Trading WS typed batch calls): only a real JSON <c>true</c> counts; text such as "true"/"false", numbers,
+    /// null or a missing key all mean "not true".
+    /// </param>
+    internal static BatchOrderResult FromJson(JsonElement d, bool strictSuccess) => new()
     {
         ClientRequestId = Converter.ToStr(Converter.GetProp(d, "clientRequestId")),
         OrderId = Converter.ToStr(Converter.GetProp(d, "orderId")),
         Status = Converter.ToStr(Converter.GetProp(d, "orderStatus")),
-        Success = Converter.ToBool(Converter.GetProp(d, "success")),
+        Success = strictSuccess
+            ? Converter.GetProp(d, "success") is { ValueKind: JsonValueKind.True }
+            : Converter.ToBool(Converter.GetProp(d, "success")),
         ErrorCode = Converter.ToStr(Converter.GetProp(d, "errorCode")),
         ErrorMessage = Converter.ToStr(Converter.GetProp(d, "errorMessage")),
         ClientCancelId = Converter.ToStr(Converter.GetProp(d, "clientCancelId")),
@@ -117,7 +134,10 @@ public sealed class BatchOrderResponse
     public string BatchRequestId { get; set; } = string.Empty;
     public List<BatchOrderResult> Results { get; set; } = [];
 
-    internal static BatchOrderResponse FromJson(JsonElement el)
+    internal static BatchOrderResponse FromJson(JsonElement el) => FromJson(el, strictSuccess: false);
+
+    /// <summary>Lenient parse: a missing, null or odd <c>results</c> gives an empty list; items that are not objects are skipped. Never throws.</summary>
+    internal static BatchOrderResponse FromJson(JsonElement el, bool strictSuccess)
     {
         var d = Converter.Payload(el);
         return new BatchOrderResponse
@@ -125,7 +145,7 @@ public sealed class BatchOrderResponse
             BatchRequestId = Converter.ToStr(Converter.GetProp(d, "batchRequestId")),
             Results = Converter.GetArray(Converter.GetProp(d, "results"))
                 .Where(r => r.ValueKind == JsonValueKind.Object)
-                .Select(BatchOrderResult.FromJson)
+                .Select(r => BatchOrderResult.FromJson(r, strictSuccess))
                 .ToList(),
         };
     }

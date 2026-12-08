@@ -81,6 +81,39 @@ public sealed class TradingWsService : IAsyncDisposable
     public Task<TradingWsResponse> BatchCancelOrdersAsync(IReadOnlyCollection<BatchCancelOrderItem> orders, CancellationToken ct = default) =>
         Client.RequestAsync("order.batchCancel", TradingService.BuildBatchCancel(_config, orders), ct);
 
+    /// <summary>
+    /// Same request as <see cref="BatchNewOrdersAsync"/> (no retry), but the ack is returned as a typed
+    /// <see cref="BatchOrderResponse"/> (<c>BatchRequestId</c> and <c>Results</c>, one item per order).
+    /// <para>
+    /// IMPORTANT: over the WebSocket, <c>Success = true</c> on an item only means the server ACCEPTED that order for
+    /// processing. It is not the final outcome: the real result of each order arrives later as an order event
+    /// (see <c>SubscribeOrderEventsAsync</c>).
+    /// </para>
+    /// <para>
+    /// Parsing is lenient and never throws: a missing, null or odd <c>results</c> gives an empty list and items that
+    /// are not JSON objects are skipped. <c>Success</c> is strict: only a real JSON <c>true</c> is true; the text
+    /// "true", a number, null or a missing key all give false.
+    /// </para>
+    /// </summary>
+    public async Task<BatchOrderResponse> PlaceBatchOrdersAsync(IReadOnlyCollection<BatchPlaceOrderItem> orders, CancellationToken ct = default)
+    {
+        var response = await BatchNewOrdersAsync(orders, ct).ConfigureAwait(false);
+        return BatchOrderResponse.FromJson(ResultOf(response), strictSuccess: true);
+    }
+
+    /// <summary>
+    /// Same request as <see cref="BatchCancelOrdersAsync"/> (no retry), with the ack typed as
+    /// <see cref="BatchOrderResponse"/>; each item also carries <c>ClientCancelId</c>.
+    /// <c>Success = true</c> only means the server ACCEPTED the cancel; the final outcome of each order comes later as an
+    /// order event. Parsing is lenient (empty list for a missing/odd <c>results</c>) and <c>Success</c> is strict
+    /// (only a real JSON <c>true</c>), see <see cref="PlaceBatchOrdersAsync"/>.
+    /// </summary>
+    public async Task<BatchOrderResponse> CancelBatchOrdersAsync(IReadOnlyCollection<BatchCancelOrderItem> orders, CancellationToken ct = default)
+    {
+        var response = await BatchCancelOrdersAsync(orders, ct).ConfigureAwait(false);
+        return BatchOrderResponse.FromJson(ResultOf(response), strictSuccess: true);
+    }
+
     // ── FCO ─────────────────────────────────────────────────────────────────
 
     private async Task<FCOPlaceResponse> PlaceFcoAsync(Dictionary<string, object?> payload, CancellationToken ct)
@@ -133,7 +166,7 @@ public sealed class TradingWsService : IAsyncDisposable
         return FCOCancelResponse.FromJson(ResultOf(response));
     }
 
-    /// <summary>Lists conditional orders (<c>fco.list</c>); takes a single process status, not a list.</summary>
+    /// <summary>Lists conditional orders (<c>fco.list</c>); takes a single process status, not a list. <c>fromDate</c>/<c>toDate</c> are dates only (<c>yyyy/MM/dd</c>), no time of day.</summary>
     public Task<TradingWsResponse> ListFcoAsync(
         string accountNo, string? fcoId = null, string? type = null, string? processStatus = null, string? symbol = null,
         string? side = null, string? fromDate = null, string? toDate = null, int? pageIndex = null, int? pageSize = null,
@@ -185,6 +218,20 @@ public sealed class TradingWsService : IAsyncDisposable
     public Task SubscribePortfolioEventsAsync(string accountNo, CancellationToken ct = default) =>
         Client.SubscribeAsync("TRADING", [AccountTopic("portfolio", accountNo)], ct);
 
+    /// <summary>
+    /// Same as <see cref="SubscribeOrderEventsAsync"/> (topic <c>order.&lt;account&gt;</c>, channel TRADING) but WAITS for the
+    /// server's ack and returns it as a <see cref="SubscribeAckResult"/>. See <see cref="TradingWsClient.SubscribeWithAckAsync"/>
+    /// for the errors, the timeout (<paramref name="timeoutMs"/>, default the request timeout), the one-at-a-time rule and the
+    /// limit when an ack arrives after a timeout. Based on the text of the ack: only a count is known for refused topics,
+    /// and the account number never appears in the result, an error or a log.
+    /// </summary>
+    public Task<SubscribeAckResult> SubscribeOrderEventsWithAckAsync(string accountNo, int? timeoutMs = null, CancellationToken ct = default) =>
+        Client.SubscribeWithAckAsync("TRADING", [AccountTopic("order", accountNo)], timeoutMs, ct);
+
+    /// <summary>Same as <see cref="SubscribePortfolioEventsAsync"/> but waits for the ack; see <see cref="SubscribeOrderEventsWithAckAsync"/>.</summary>
+    public Task<SubscribeAckResult> SubscribePortfolioEventsWithAckAsync(string accountNo, int? timeoutMs = null, CancellationToken ct = default) =>
+        Client.SubscribeWithAckAsync("TRADING", [AccountTopic("portfolio", accountNo)], timeoutMs, ct);
+
     public Task UnsubscribePortfolioEventsAsync(string accountNo, CancellationToken ct = default) =>
         Client.UnsubscribeAsync("TRADING", [AccountTopic("portfolio", accountNo)], ct);
 
@@ -226,15 +273,24 @@ public sealed class TradingWsService : IAsyncDisposable
         return Client.RequestAsync("query.ppmmrAccount", new Dictionary<string, object?> { ["accountNo"] = accountNo }, ct);
     }
 
+    /// <summary>
+    /// Order book of an account over a date range (wire command <c>query.orderBook</c>).
+    /// <paramref name="fromDate"/> and <paramref name="toDate"/> are REQUIRED (the server refuses the command without
+    /// them): <c>yyyy/MM/dd</c> only, <c>fromDate</c> not after <c>toDate</c>. The default <c>null</c> only keeps the
+    /// signature unchanged; a missing, empty or whitespace-only date throws <see cref="ValidationException"/> before
+    /// any frame is sent. <paramref name="symbol"/>, <paramref name="orderStatus"/>, <paramref name="pageIndex"/> and
+    /// <paramref name="pageSize"/> are optional.
+    /// </summary>
+    /// <exception cref="ValidationException">accountNo, fromDate or toDate missing, a date not <c>yyyy/MM/dd</c>, or fromDate after toDate.</exception>
     public Task<TradingWsResponse> QueryOrderBookAsync(
         string accountNo, string? fromDate = null, string? toDate = null, string? symbol = null, string? orderStatus = null,
         int? pageIndex = null, int? pageSize = null, CancellationToken ct = default)
     {
         Validate.RequireNonEmpty(accountNo, "accountNo");
-        var parameters = new Dictionary<string, object?> { ["accountNo"] = accountNo };
-        if (fromDate is not null && toDate is not null) Validate.RequireDateRange(fromDate, toDate);
-        if (fromDate is not null) { Validate.ParseDateArg(fromDate, "from"); parameters["from"] = fromDate; }
-        if (toDate is not null) { Validate.ParseDateArg(toDate, "to"); parameters["to"] = toDate; }
+        Validate.RequireNonEmpty(fromDate, "from");
+        Validate.RequireNonEmpty(toDate, "to");
+        Validate.RequireDateRange(fromDate, toDate);
+        var parameters = new Dictionary<string, object?> { ["accountNo"] = accountNo, ["from"] = fromDate, ["to"] = toDate };
         if (symbol is not null) parameters["symbol"] = symbol;
         if (orderStatus is not null) parameters["orderStatus"] = orderStatus;
         if (pageIndex is not null) parameters["pageIndex"] = pageIndex.Value;

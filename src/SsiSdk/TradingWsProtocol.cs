@@ -19,6 +19,12 @@ public sealed class TradingWsResponse
 
     public long? ReceivedTime { get; init; }
 
+    /// <summary>
+    /// Server-side processing time in milliseconds (the server rounds to 2 decimals); null when the frame has none.
+    /// Like <see cref="ReceivedTime"/>, it is only on frames that answer a command directly, not on pushes or acks.
+    /// </summary>
+    public double? ServerProcessingTime { get; init; }
+
     internal static TradingWsResponse FromFrame(JsonElement frame)
     {
         var rate = new Dictionary<string, JsonElement>();
@@ -27,6 +33,10 @@ public sealed class TradingWsResponse
         long? received = null;
         if (frame.TryGetProperty("receivedTime", out var rt) && rt.ValueKind == JsonValueKind.Number && rt.TryGetInt64(out var r))
             received = r;
+        double? processing = null;
+        if (frame.TryGetProperty("serverProcessingTime", out var sp) && sp.ValueKind == JsonValueKind.Number
+            && sp.TryGetDouble(out var ms) && double.IsFinite(ms))
+            processing = ms;
         return new TradingWsResponse
         {
             Id = StringOf(frame, "id"),
@@ -35,6 +45,7 @@ public sealed class TradingWsResponse
             Result = frame.TryGetProperty("result", out var res) ? res.Clone() : default,
             RateLimit = rate,
             ReceivedTime = received,
+            ServerProcessingTime = processing,
         };
     }
 
@@ -50,6 +61,69 @@ public sealed class TradingWsResponse
         if (s.ValueKind == JsonValueKind.String && int.TryParse(s.GetString(), out var m)) return m;
         return 0;
     }
+}
+
+/// <summary>Kinds a <see cref="TradingEvent"/> topic can have, from its prefix.</summary>
+public static class TradingEventKind
+{
+    /// <summary>Topic starts with <c>order.</c>.</summary>
+    public const string Order = "order";
+
+    /// <summary>Topic starts with <c>portfolio.</c>.</summary>
+    public const string Portfolio = "portfolio";
+
+    /// <summary>Any other topic; never an error.</summary>
+    public const string Unknown = "unknown";
+}
+
+/// <summary>
+/// A broadcast frame of the trading socket: <c>{"channel","topic","data"}</c> (no <c>id</c>).
+/// <see cref="Data"/> stays the raw JSON; this class does not parse it. The topic carries the account
+/// number, so neither <see cref="Topic"/> nor <see cref="Data"/> is written to logs or <c>ToString</c>.
+/// </summary>
+public sealed class TradingEvent
+{
+    public string Channel { get; init; } = "";
+
+    public string Topic { get; init; } = "";
+
+    /// <summary>The <c>data</c> member as sent; Undefined when the frame had none.</summary>
+    public JsonElement Data { get; init; }
+
+    /// <summary><see cref="TradingEventKind"/> of <see cref="Topic"/>.</summary>
+    public string Kind => KindOf(Topic);
+
+    /// <summary>Kind by topic prefix (<c>order.</c>, <c>portfolio.</c>); anything else is <see cref="TradingEventKind.Unknown"/>.</summary>
+    public static string KindOf(string? topic)
+    {
+        if (string.IsNullOrEmpty(topic)) return TradingEventKind.Unknown;
+        if (topic.StartsWith("order.", StringComparison.OrdinalIgnoreCase)) return TradingEventKind.Order;
+        if (topic.StartsWith("portfolio.", StringComparison.OrdinalIgnoreCase)) return TradingEventKind.Portfolio;
+        return TradingEventKind.Unknown;
+    }
+
+    /// <summary>
+    /// Reads a frame given to <see cref="TradingWsClient.OnEvent"/> as a broadcast event; null when it has no
+    /// string <c>channel</c> and <c>topic</c> (for example a late command reply). Frames of another shape (not an object,
+    /// missing or non-string <c>channel</c>/<c>topic</c>) give null. It can still throw <see cref="InvalidOperationException"/>
+    /// when <c>channel</c> or <c>topic</c> is a string that cannot be decoded (for example a lone surrogate escape such as \ud800).
+    /// The reader of the connection is not affected (it keeps running); only the caller's own <see cref="TradingWsClient.OnEvent"/>
+    /// handler sees the exception, so catch it there if frames from the server may be malformed.
+    /// </summary>
+    public static TradingEvent? FromFrame(JsonElement frame)
+    {
+        if (frame.ValueKind != JsonValueKind.Object) return null;
+        if (!frame.TryGetProperty("channel", out var channel) || channel.ValueKind != JsonValueKind.String) return null;
+        if (!frame.TryGetProperty("topic", out var topic) || topic.ValueKind != JsonValueKind.String) return null;
+        return new TradingEvent
+        {
+            Channel = channel.GetString() ?? "",
+            Topic = topic.GetString() ?? "",
+            Data = frame.TryGetProperty("data", out var data) ? data.Clone() : default,
+        };
+    }
+
+    public override string ToString() => $"TradingEvent(Kind={Kind})";
 }
 
 internal static class TradingWsProtocol
@@ -91,7 +165,10 @@ internal static class TradingWsProtocol
             + "}";
     }
 
-    /// <summary>Returns the frame, or throws <see cref="TradingWsError"/> for an error frame.</summary>
+    /// <summary>
+    /// Returns the frame, or throws <see cref="TradingWsError"/> for an error frame. <paramref name="encodingHint"/>
+    /// ("auto", "hex" or "base64") only adds a hint to the message of a refused signature; the code stays the server's.
+    /// </summary>
     public static JsonElement Unwrap(JsonElement frame, string? encodingHint = null)
     {
         var hasError = frame.TryGetProperty("error", out var error)
@@ -106,7 +183,12 @@ internal static class TradingWsProtocol
             code = TradingWsResponse.StringOf(error, "code");
             message = TradingWsResponse.StringOf(error, "message");
         }
-        if (!string.IsNullOrEmpty(encodingHint) && SignatureCodes.Contains(code))
+        if (encodingHint == "auto" && SignatureCodes.Contains(code))
+        {
+            message += " (signature rejected: signed as hex, the command was not resent; check that "
+                + "Config.PrivateKey is the key registered for this API key)";
+        }
+        else if (!string.IsNullOrEmpty(encodingHint) && SignatureCodes.Contains(code))
         {
             var other = encodingHint == "base64" ? "hex" : "base64";
             message += $" (signature rejected: signed as {encodingHint}; if every signed command fails "
@@ -114,11 +196,6 @@ internal static class TradingWsProtocol
         }
         throw new TradingWsError(status, code, message);
     }
-
-    public static TradingWsError BothRefused(TradingWsError error) =>
-        new(error.Status, error.ErrorCode,
-            $"{error.ServerMessage} (refused with a base64 and a hex signature: check that "
-            + "Config.PrivateKey is the key registered for this API key)");
 
     /// <summary>A post-upgrade refusal: <c>{"code": 401|403|429|500, "msg": ...}</c> with no id.</summary>
     public static bool IsRejection(JsonElement frame) =>

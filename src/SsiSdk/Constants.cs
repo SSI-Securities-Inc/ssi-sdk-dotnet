@@ -51,13 +51,28 @@ public static class Constants
     public const int RateLimitMaxWaitMs = 30_000;
 
     public const int MaxClientRequestIdLength = 20;
+    // SDK default for Config.MaxBatchOrders. The server code default is 50 (OrderConfig.MaxBatchOrderCount), set per environment; production value not confirmed.
     public const int MaxBatchOrders = 20;
     public const int MaxFcoWindowDays = 31;
 
     public const int WsReconnectMaxDelayMs = 60_000;
     public const int WsRateLimitBackoffMs = 30_000;
+    // Ceiling for the wait after a 429 refusal, even when the server sends a larger retryAfter:
+    // keeps the value in range for TimeSpan / Task.Delay and stops the stream from stalling too long.
+    public const int WsRateLimitMaxWaitMs = 180_000;
     public const int WsTokenRefreshLeadMs = 60_000;
+    // Longest single wait of the stream supervisor before it re-opens the socket with a fresh token (24 hours).
+    // When the refresh is further away it waits this long and computes the remaining time again; keeps the value
+    // in range for TimeSpan / Task.Delay (Task.Delay throws past ~49.7 days).
+    public const int WsTokenRefreshMaxWaitMs = 86_400_000;
+    // Shortest time between two proactive token refreshes of the stream supervisor (counted on a monotonic clock).
+    // When the expiry is still past (or inside the lead) right after a refresh, the next refresh waits out the rest of this
+    // interval instead of refreshing and reconnecting in a tight loop. The first refresh after a connect is not delayed.
+    public const int WsTokenRefreshMinIntervalMs = 30_000;
     public const int WsServerMaxConnections = 10;
+    // Max bytes of one outgoing subscribe/unsubscribe frame; longer requests are split.
+    // FastConnect.Stream does not enforce a frame size limit in its code (it reassembles
+    // fragmented messages without a cap), so 4000 bytes is kept only as a defensive limit.
     public const int WsMaxFrameBytes = 4000;
     public const int WsStableMs = 10_000;
 

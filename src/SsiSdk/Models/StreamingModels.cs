@@ -15,6 +15,16 @@ internal static class SM
 
     public static long L(JsonElement el, string name) => Converter.ToInt64(Converter.GetProp(el, name));
 
+    /// <summary>The volumes of an array of [price, volume] pairs as 64-bit values, skipping the same malformed entries as <see cref="Levels"/> so the list stays parallel to the prices.</summary>
+    public static void LevelVolumesLong(JsonElement el, string name, List<long> volumes)
+    {
+        foreach (var item in Converter.GetArray(Converter.GetProp(el, name)))
+        {
+            if (item.ValueKind != JsonValueKind.Array || item.GetArrayLength() < 2) continue;
+            volumes.Add(Converter.ToInt64(item.EnumerateArray().Skip(1).First()));
+        }
+    }
+
     /// <summary>Split an array of [price, volume] pairs into parallel lists, skipping malformed entries.</summary>
     public static void Levels(JsonElement el, string name, List<decimal> prices, List<int> volumes)
     {
@@ -58,6 +68,12 @@ public sealed class TradeMessage
     public decimal? Low { get; set; }
     public decimal? Avg { get; set; }
 
+    /// <summary><see cref="Quantity"/> as a 64-bit value. <see cref="Quantity"/> clamps at <see cref="int.MaxValue"/>; this one does not. Missing or null is 0.</summary>
+    public long QuantityLong { get; set; }
+
+    /// <summary><see cref="TotalVolume"/> as a 64-bit value (no clamp). Missing or null is 0.</summary>
+    public long TotalVolumeLong { get; set; }
+
     internal static TradeMessage FromJson(JsonElement el) => new()
     {
         TradingTime = SM.S(el, "t"),
@@ -70,6 +86,8 @@ public sealed class TradeMessage
         High = SM.OptD(el, "h"),
         Low = SM.OptD(el, "l"),
         Avg = SM.OptD(el, "a"),
+        QuantityLong = SM.L(el, "q"),
+        TotalVolumeLong = SM.L(el, "v"),
     };
 }
 
@@ -128,6 +146,10 @@ public sealed class IndexTickMessage
 
 public sealed class IntervalMessage
 {
+    /// <summary>
+    /// Always <see cref="DataType.Trade"/>, including candles of index topics (<c>trade.index.*@1m</c>/<c>@5m</c>).
+    /// The SDK does not set it from the topic; use the topic you subscribed to tell candle sources apart.
+    /// </summary>
     public string Type { get; set; } = DataType.Trade;
     public string IntervalTime { get; set; } = string.Empty;
     public string TradingTime { get; set; } = string.Empty;
@@ -137,6 +159,9 @@ public sealed class IntervalMessage
     public decimal Low { get; set; }
     public decimal Close { get; set; }
     public int Volume { get; set; }
+
+    /// <summary><see cref="Volume"/> as a 64-bit value. <see cref="Volume"/> clamps at <see cref="int.MaxValue"/>; this one does not.</summary>
+    public long VolumeLong { get; set; }
 
     internal static IntervalMessage FromJson(JsonElement el) => new()
     {
@@ -148,6 +173,7 @@ public sealed class IntervalMessage
         Low = SM.D(el, "l"),
         Close = SM.D(el, "c"),
         Volume = SM.I(el, "v"),
+        VolumeLong = SM.L(el, "v"),
     };
 }
 
@@ -161,11 +187,19 @@ public sealed class QuoteMessage
     public List<decimal> AskPrices { get; set; } = [];
     public List<int> AskVolumes { get; set; } = [];
 
+    /// <summary><see cref="BidVolumes"/> without the int clamp; same order and length as <see cref="BidPrices"/>.</summary>
+    public List<long> BidVolumesLong { get; set; } = [];
+
+    /// <summary><see cref="AskVolumes"/> without the int clamp; same order and length as <see cref="AskPrices"/>.</summary>
+    public List<long> AskVolumesLong { get; set; } = [];
+
     internal static QuoteMessage FromJson(JsonElement el)
     {
         var qm = new QuoteMessage { TradingTime = SM.S(el, "t"), Symbol = SM.S(el, "s") };
         SM.Levels(el, "bids", qm.BidPrices, qm.BidVolumes);
         SM.Levels(el, "asks", qm.AskPrices, qm.AskVolumes);
+        SM.LevelVolumesLong(el, "bids", qm.BidVolumesLong);
+        SM.LevelVolumesLong(el, "asks", qm.AskVolumesLong);
         return qm;
     }
 }
@@ -256,6 +290,18 @@ public sealed class ForeignRoomMessage
     public int SellQuantity { get; set; }
     public long SellValue { get; set; }
 
+    /// <summary><see cref="TotalRoom"/> as a 64-bit value (no clamp; a fraction is cut off). Missing or null is 0.</summary>
+    public long TotalRoomLong { get; set; }
+
+    /// <summary><see cref="CurrentRoom"/> as a 64-bit value (no clamp). Missing or null is 0.</summary>
+    public long CurrentRoomLong { get; set; }
+
+    /// <summary><see cref="BuyQuantity"/> as a 64-bit value (no clamp). Missing or null is 0.</summary>
+    public long BuyQuantityLong { get; set; }
+
+    /// <summary><see cref="SellQuantity"/> as a 64-bit value (no clamp). Missing or null is 0.</summary>
+    public long SellQuantityLong { get; set; }
+
     internal static ForeignRoomMessage FromJson(JsonElement el) => new()
     {
         TradingTime = SM.S(el, "t"),
@@ -266,6 +312,10 @@ public sealed class ForeignRoomMessage
         BuyValue = SM.L(el, "bv"),
         SellQuantity = SM.I(el, "sq"),
         SellValue = SM.L(el, "sv"),
+        TotalRoomLong = SM.L(el, "tr"),
+        CurrentRoomLong = SM.L(el, "cr"),
+        BuyQuantityLong = SM.L(el, "bq"),
+        SellQuantityLong = SM.L(el, "sq"),
     };
 }
 
@@ -279,6 +329,12 @@ public sealed class PutMessage
     public int TotalQuantity { get; set; }
     public long TotalValue { get; set; }
 
+    /// <summary><see cref="Quantity"/> as a 64-bit value (no clamp). Missing or null is 0.</summary>
+    public long QuantityLong { get; set; }
+
+    /// <summary><see cref="TotalQuantity"/> as a 64-bit value (no clamp). Missing or null is 0.</summary>
+    public long TotalQuantityLong { get; set; }
+
     internal static PutMessage FromJson(JsonElement el) => new()
     {
         TradingTime = SM.S(el, "t"),
@@ -287,6 +343,8 @@ public sealed class PutMessage
         Quantity = SM.I(el, "q"),
         TotalQuantity = SM.I(el, "tq"),
         TotalValue = SM.L(el, "tv"),
+        QuantityLong = SM.L(el, "q"),
+        TotalQuantityLong = SM.L(el, "tq"),
     };
 }
 
@@ -302,6 +360,15 @@ public sealed class OddLotMessage
     public List<decimal> AskPrices { get; set; } = [];
     public List<int> AskVolumes { get; set; } = [];
 
+    /// <summary><see cref="Quantity"/> as a 64-bit value (no clamp). Missing or null is 0.</summary>
+    public long QuantityLong { get; set; }
+
+    /// <summary><see cref="BidVolumes"/> without the int clamp; same order and length as <see cref="BidPrices"/>.</summary>
+    public List<long> BidVolumesLong { get; set; } = [];
+
+    /// <summary><see cref="AskVolumes"/> without the int clamp; same order and length as <see cref="AskPrices"/>.</summary>
+    public List<long> AskVolumesLong { get; set; } = [];
+
     internal static OddLotMessage FromJson(JsonElement el)
     {
         var ol = new OddLotMessage
@@ -310,9 +377,12 @@ public sealed class OddLotMessage
             Symbol = SM.S(el, "s"),
             Price = SM.D(el, "p"),
             Quantity = SM.I(el, "q"),
+            QuantityLong = SM.L(el, "q"),
         };
         SM.Levels(el, "bids", ol.BidPrices, ol.BidVolumes);
         SM.Levels(el, "asks", ol.AskPrices, ol.AskVolumes);
+        SM.LevelVolumesLong(el, "bids", ol.BidVolumesLong);
+        SM.LevelVolumesLong(el, "asks", ol.AskVolumesLong);
         return ol;
     }
 }
@@ -338,17 +408,34 @@ public sealed class OrderStatusMessage
     public string? Status { get; set; }
     public string InputTime { get; set; } = string.Empty;
     public string ModifiedTime { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Always read from the frame's <c>rejectReason</c> (same value as <see cref="RejectReason"/>). It never falls
+    /// back to the frame's <c>errorMessage</c>; read <see cref="ErrorMessage"/> when you need that field.
+    /// </summary>
     public string Message { get; set; } = string.Empty;
     public decimal AvgPrice { get; set; }
     public string RejectReason { get; set; } = string.Empty;
     public string SystemRequestId { get; set; } = string.Empty;
     public string ErrorCode { get; set; } = string.Empty;
+
+    /// <summary>The frame's <c>errorMessage</c> field. Separate from <see cref="Message"/>/<see cref="RejectReason"/>.</summary>
     public string ErrorMessage { get; set; } = string.Empty;
     public string NotifyId { get; set; } = string.Empty;
     public string ConnectionId { get; set; } = string.Empty;
 
     [Obsolete("Use ModifiedTime.")]
     public string ModifyTime => ModifiedTime;
+
+    // The int quantities above clamp at int.MaxValue; these carry the exact 64-bit value (null or missing gives 0).
+    /// <summary><see cref="Quantity"/> without the int clamp.</summary>
+    public long QuantityLong { get; set; }
+    /// <summary><see cref="OsQuantity"/> without the int clamp.</summary>
+    public long OsQuantityLong { get; set; }
+    /// <summary><see cref="FilledQuantity"/> without the int clamp.</summary>
+    public long FilledQuantityLong { get; set; }
+    /// <summary><see cref="CancelQuantity"/> without the int clamp.</summary>
+    public long CancelQuantityLong { get; set; }
 
     internal static OrderStatusMessage FromJson(JsonElement el)
     {
@@ -378,6 +465,10 @@ public sealed class OrderStatusMessage
             ErrorMessage = SM.S(el, "errorMessage"),
             NotifyId = SM.S(el, "notifyId"),
             ConnectionId = SM.S(el, "connectionId"),
+            QuantityLong = SM.L(el, "quantity"),
+            OsQuantityLong = SM.L(el, "osQty"),
+            FilledQuantityLong = SM.L(el, "filledQty"),
+            CancelQuantityLong = SM.L(el, "cancelQty"),
         };
     }
 }
@@ -397,6 +488,9 @@ public sealed class OrderMatchMessage
     public int MatchQty { get; set; }
     public string MatchTime { get; set; } = string.Empty;
 
+    /// <summary><see cref="MatchQty"/> without the int clamp (null or missing gives 0).</summary>
+    public long MatchQtyLong { get; set; }
+
     internal static OrderMatchMessage FromJson(JsonElement el) => new()
     {
         NotifyId = SM.S(el, "notifyId"),
@@ -409,6 +503,7 @@ public sealed class OrderMatchMessage
         MatchPrice = SM.D(el, "matchPrice"),
         MatchQty = SM.I(el, "matchQty"),
         MatchTime = SM.S(el, "matchTime"),
+        MatchQtyLong = SM.L(el, "matchQty"),
     };
 }
 
@@ -435,6 +530,19 @@ public sealed class PortfolioMessage
     public decimal? TradingPL { get; set; }
     public string PositionType { get; set; } = string.Empty;
 
+    // Declared before NotifyId/ConnectionId on purpose: a test pins those two as the last members.
+    /// <summary><see cref="LongQty"/> without the int clamp (null or missing gives 0).</summary>
+    public long LongQtyLong { get; set; }
+    /// <summary><see cref="ShortQty"/> without the int clamp (null or missing gives 0).</summary>
+    public long ShortQtyLong { get; set; }
+    /// <summary><see cref="Net"/> without the int clamp (null or missing gives 0).</summary>
+    public long NetLong { get; set; }
+
+    /// <summary>Message id the server sends (offset of the source topic) as a string; empty when missing.</summary>
+    public string NotifyId { get; set; } = string.Empty;
+    /// <summary>Connection that placed the order behind this update; empty when the server sends null or omits it.</summary>
+    public string ConnectionId { get; set; } = string.Empty;
+
     internal static PortfolioMessage FromJson(JsonElement el) => new()
     {
         AccountNo = SM.S(el, "accountNo"),
@@ -452,6 +560,11 @@ public sealed class PortfolioMessage
         FloatingPL = SM.OptD(el, "floatingPL"),
         TradingPL = SM.OptD(el, "tradingPL"),
         PositionType = SM.S(el, "positionType"),
+        NotifyId = SM.S(el, "notifyId"),
+        ConnectionId = SM.S(el, "connectionId"),
+        LongQtyLong = SM.L(el, "longQty"),
+        ShortQtyLong = SM.L(el, "shortQty"),
+        NetLong = SM.L(el, "net"),
     };
 }
 
@@ -472,6 +585,11 @@ public sealed class FCOOrderUpdateMessage
     public string Username { get; set; } = string.Empty;
     public string EventType { get; set; } = string.Empty;
     public string? FCOType { get; set; }
+
+    /// <summary><see cref="MatchedQuantity"/> without the int clamp (null or missing gives 0).</summary>
+    public long MatchedQuantityLong { get; set; }
+    /// <summary><see cref="Quantity"/> without the int clamp (null or missing gives 0).</summary>
+    public long QuantityLong { get; set; }
 
     internal static FCOOrderUpdateMessage FromJson(JsonElement el)
     {
@@ -498,6 +616,8 @@ public sealed class FCOOrderUpdateMessage
                 common.Type,
                 SsiSdk.FCOType.GTD, SsiSdk.FCOType.Stop, SsiSdk.FCOType.StopLimit, SsiSdk.FCOType.TrailingStop,
                 SsiSdk.FCOType.TrailingStopLimit, SsiSdk.FCOType.OCO, SsiSdk.FCOType.BullBear),
+            MatchedQuantityLong = common.MatchedQuantityLong,
+            QuantityLong = common.QuantityLong,
         };
     }
 }

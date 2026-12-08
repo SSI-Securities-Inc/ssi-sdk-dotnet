@@ -5,7 +5,8 @@ namespace SsiSdk.Models;
 
 /// <summary>Fields every FCO payload carries (REST list / order book and stream events alike).</summary>
 internal readonly record struct FcoCommon(
-    string FcoId, string AccountNo, string Symbol, int Quantity, int MatchedQuantity, bool IsPlaceOrder, string? Type)
+    string FcoId, string AccountNo, string Symbol, int Quantity, int MatchedQuantity, bool IsPlaceOrder, string? Type,
+    long QuantityLong = 0, long MatchedQuantityLong = 0)
 {
     internal static FcoCommon Parse(JsonElement data) => new(
         FcoId: Converter.ToStr(Converter.Pick(data, "fcoId", "FcoId")),
@@ -14,7 +15,9 @@ internal readonly record struct FcoCommon(
         Quantity: Converter.ToInt(Converter.Pick(data, "quantity", "Quantity")),
         MatchedQuantity: Converter.ToInt(Converter.Pick(data, "matchedQuantity", "matchedQuality")),
         IsPlaceOrder: Converter.ToBool(Converter.Pick(data, "isPlaceOrder", "IsPlaceOrder")),
-        Type: Converter.ToOptStr(Converter.GetProp(data, "type")));
+        Type: Converter.ToOptStr(Converter.GetProp(data, "type")),
+        QuantityLong: Converter.ToInt64(Converter.Pick(data, "quantity", "Quantity")),
+        MatchedQuantityLong: Converter.ToInt64(Converter.Pick(data, "matchedQuantity", "matchedQuality")));
 }
 
 /// <summary>The server encodes the trigger operator as a number 0..4 in responses; requests use the name.</summary>
@@ -126,6 +129,34 @@ public record FCOInfo
     public FCOParams? Params { get; init; }
     public string? OrderType { get; init; }
 
+    /// <summary><see cref="Quantity"/> without the int clamp (<see cref="Quantity"/> stops at <see cref="int.MaxValue"/>). Missing or null is 0.</summary>
+    public long QuantityLong { get; init; }
+
+    /// <summary><see cref="MatchedQuantity"/> without the int clamp. Missing or null is 0.</summary>
+    public long MatchedQuantityLong { get; init; }
+
+    // The record's generated ToString would print every property; keep ClientID (read from "username") out of it.
+    // Every other member is printed as before, in the same order and format.
+    protected virtual bool PrintMembers(System.Text.StringBuilder builder)
+    {
+        builder.Append("FCOID = ").Append(FCOID);
+        builder.Append(", AccountNo = ").Append(AccountNo);
+        builder.Append(", Quantity = ").Append(Quantity.ToString());
+        builder.Append(", Price = ").Append(Price);
+        builder.Append(", PriceSlip = ").Append(PriceSlip?.ToString());
+        builder.Append(", Symbol = ").Append(Symbol);
+        builder.Append(", Type = ").Append(Type);
+        builder.Append(", FromDate = ").Append(FromDate);
+        builder.Append(", ToDate = ").Append(ToDate);
+        builder.Append(", MatchedQuantity = ").Append(MatchedQuantity.ToString());
+        builder.Append(", IsPlaceOrder = ").Append(IsPlaceOrder.ToString());
+        builder.Append(", Status = ").Append(Status);
+        builder.Append(", Detail = ").Append(Detail);
+        builder.Append(", Params = ").Append(Params?.ToString());
+        builder.Append(", OrderType = ").Append(OrderType);
+        return true;
+    }
+
     internal static FCOInfo FromJson(JsonElement data)
     {
         var common = FcoCommon.Parse(data);
@@ -147,6 +178,8 @@ public record FCOInfo
             Detail = Converter.ToStr(Converter.GetProp(data, "detail")),
             Params = FCOParams.FromJson(Converter.Pick(data, "params", "fco_params", "fcoParams")),
             OrderType = Converter.ToOptStr(Converter.GetProp(data, "orderType")),
+            QuantityLong = common.QuantityLong,
+            MatchedQuantityLong = common.MatchedQuantityLong,
         };
     }
 }
@@ -200,6 +233,15 @@ public record FCOOrder
     public string Detail { get; init; } = string.Empty;
     public string? Type { get; init; }
 
+    /// <summary><see cref="Quantity"/> without the int clamp (<see cref="Quantity"/> stops at <see cref="int.MaxValue"/>). Missing or null is 0.</summary>
+    public long QuantityLong { get; init; }
+
+    /// <summary><see cref="MatchedQuantity"/> without the int clamp. Missing or null is 0.</summary>
+    public long MatchedQuantityLong { get; init; }
+
+    /// <summary><see cref="OSQuantity"/> without the int clamp. Missing or null is 0.</summary>
+    public long OSQuantityLong { get; init; }
+
     internal static FCOOrder FromJson(JsonElement data)
     {
         var common = FcoCommon.Parse(data);
@@ -224,6 +266,9 @@ public record FCOOrder
             Status = Converter.ToOptStr(Converter.GetProp(data, "status")),
             Detail = Converter.ToStr(Converter.GetProp(data, "detail")),
             Type = common.Type,
+            QuantityLong = common.QuantityLong,
+            MatchedQuantityLong = common.MatchedQuantityLong,
+            OSQuantityLong = Converter.ToInt64(Converter.GetProp(data, "osQuantity")),
         };
     }
 }
@@ -263,8 +308,28 @@ public record FCOCancelResponse
 {
     public string FCOID { get; init; } = string.Empty;
 
-    internal static FCOCancelResponse FromJson(JsonElement data) =>
-        new() { FCOID = Converter.ToStr(Converter.GetProp(Converter.Payload(data), "fcoId")) };
+    /// <summary>
+    /// User identifier the server returns (taken from the token subject); empty when missing or null.
+    /// Do not log it. It is left out of <c>ToString()</c>.
+    /// </summary>
+    public string Username { get; init; } = string.Empty;
+
+    // The record's generated ToString would print every property; keep Username out of it.
+    protected virtual bool PrintMembers(System.Text.StringBuilder builder)
+    {
+        builder.Append("FCOID = ").Append(FCOID);
+        return true;
+    }
+
+    internal static FCOCancelResponse FromJson(JsonElement data)
+    {
+        var payload = Converter.Payload(data);
+        return new()
+        {
+            FCOID = Converter.ToStr(Converter.GetProp(payload, "fcoId")),
+            Username = Converter.ToStr(Converter.GetProp(payload, "username")),
+        };
+    }
 }
 
 /// <summary>One status transition of an FCO.</summary>

@@ -108,7 +108,7 @@ public sealed class TradingService
         return payload;
     }
 
-    /// <summary>A batch holds 1..<paramref name="limit"/> orders (<c>Config.MaxBatchOrders</c>; the server default is 20).</summary>
+    /// <summary>A batch holds 1..<paramref name="limit"/> orders (<c>Config.MaxBatchOrders</c>; the SDK default is 20; the server code default is 50 (<c>OrderConfig.MaxBatchOrderCount</c>), set per environment, production value not confirmed).</summary>
     internal static IReadOnlyList<T> CheckBatch<T>(IReadOnlyCollection<T>? orders, int limit = Constants.MaxBatchOrders)
     {
         if (orders is null || orders.Count == 0)
@@ -490,17 +490,23 @@ public sealed class TradingService
         return FCOCancelResponse.FromJson(data);
     }
 
+    /// <summary>
+    /// Query of <c>fco.list</c> (REST and WebSocket share this builder). <c>fromDate</c>/<c>toDate</c> are DATES only,
+    /// <c>yyyy/MM/dd</c>: the server filters by day and answers 400213 for a time part, so a value with a time throws
+    /// <see cref="ValidationException"/> here before any request (the time is never cut silently). Creating an FCO still
+    /// needs <c>yyyy/MM/dd HH:mm:ss</c>.
+    /// </summary>
     internal static List<KeyValuePair<string, string>> BuildFcoList(
         string accountNo, string? fcoId, string? type, IEnumerable<string>? processStatus, string? symbol, string? side,
         string? fromDate, string? toDate, int? pageIndex, int? pageSize)
     {
         Validate.RequireNonEmpty(accountNo, "accountNo");
         if (fromDate is not null && toDate is not null)
-            Validate.RequireDateRange(fromDate, toDate, allowTime: true);
+            Validate.RequireDateRange(fromDate, toDate);
         else
         {
-            if (fromDate is not null) Validate.ParseDateArg(fromDate, "from", allowTime: true);
-            if (toDate is not null) Validate.ParseDateArg(toDate, "to", allowTime: true);
+            if (fromDate is not null) Validate.ParseDateArg(fromDate, "from");
+            if (toDate is not null) Validate.ParseDateArg(toDate, "to");
         }
 
         var query = new List<KeyValuePair<string, string>> { new("accountNo", accountNo) };
@@ -549,6 +555,7 @@ public sealed class TradingService
         return GetFcoListAsync(accountNo, processStatus: processStatus, pageIndex: pageIndex, pageSize: pageSize, ct: ct);
     }
 
+    /// <summary>FCOs created between two DATES, both <c>yyyy/MM/dd</c> (a time part throws <see cref="ValidationException"/>).</summary>
     public Task<FCOListResponse> GetFcoByDateAsync(string accountNo, string fromDate, string toDate, int? pageIndex = null, int? pageSize = null, CancellationToken ct = default)
     {
         Validate.RequireNonEmpty(fromDate, "from");

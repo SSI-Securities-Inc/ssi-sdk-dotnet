@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Globalization;
 using System.Text.RegularExpressions;
 using System.Text.Json;
 using SsiSdk.Internal;
@@ -22,6 +24,7 @@ internal sealed partial class WebSocketClient : IDisposable
     private readonly Func<TimeSpan, CancellationToken, Task> _sleep;
     private readonly Func<double> _random;
     private readonly Func<double> _clock;
+    private readonly Func<double> _monotonic;
 
     private readonly object _lock = new();
     private readonly object _handlerLock = new();
@@ -42,6 +45,17 @@ internal sealed partial class WebSocketClient : IDisposable
     /// <summary>Called on every connection state change; errors it throws are logged, never propagated.</summary>
     public Action<ConnectionEvent>? OnState { get; set; }
 
+    /// <summary>
+    /// Called once each time a connection ends on the peer's side (a close frame, or a drop without one: code 1006);
+    /// not for a close the SDK starts itself (disconnect, token refresh). Errors it throws are logged, never propagated.
+    /// </summary>
+    public Action<CloseInfo>? OnClose { get; set; }
+
+    private volatile CloseInfo? _lastCloseInfo;
+
+    /// <summary>The code and reason of the last close seen from the peer; null before any (and after a new <see cref="ConnectAsync"/>).</summary>
+    public CloseInfo? LastCloseInfo => _lastCloseInfo;
+
     public WebSocketClient(
         Config config,
         Func<bool, CancellationToken, Task<string?>>? tokenProvider = null,
@@ -60,6 +74,9 @@ internal sealed partial class WebSocketClient : IDisposable
         _sleep = sleepFn ?? ((delay, ct) => Task.Delay(delay, ct));
         _random = randomFn ?? Random.Shared.NextDouble;
         _clock = clock ?? (() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0);
+        // Spacing between proactive refreshes is measured on a clock that never jumps (Stopwatch), not on the wall clock.
+        // An injected clock (tests) is used for both, so a fake timeline stays consistent.
+        _monotonic = clock ?? (() => Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency);
     }
 
     private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -108,6 +125,7 @@ internal sealed partial class WebSocketClient : IDisposable
             RequireWss(_config.StreamingUrl);
             _closing = false;
             _lastError = null;
+            _lastCloseInfo = null;
             ready = NewSignal();
             _supervisorCts = new CancellationTokenSource();
             var token = _supervisorCts.Token;
@@ -227,8 +245,25 @@ internal sealed partial class WebSocketClient : IDisposable
             throw new WebSocketException($"streaming_url must use wss://, got '{Redact.SafeUrl(url)}'");
     }
 
-    private static AuthenticationException AuthError(int status) =>
-        new($"WebSocket authentication failed after refreshing the token ({status})", status.ToString(), status);
+    /// <summary>403 (missing scope) is a <see cref="ForbiddenException"/>, like REST; any other status stays a plain AuthenticationException.</summary>
+    private static AuthenticationException AuthError(int status)
+    {
+        var message = $"WebSocket authentication failed after refreshing the token ({status})";
+        return status == 403
+            ? new ForbiddenException(message, status.ToString(), status)
+            : new AuthenticationException(message, status.ToString(), status);
+    }
+
+    /// <summary>The status of an Auth refusal frame: 403 stays 403, anything else (401) reports 401.</summary>
+    private static int RejectionStatus(JsonElement? rejection)
+    {
+        if (rejection is { } frame
+            && int.TryParse(Converter.ToStr(Converter.GetProp(frame, "code")).Trim(), NumberStyles.Integer,
+                CultureInfo.InvariantCulture, out var code)
+            && code == 403)
+            return 403;
+        return 401;
+    }
 
     [GeneratedRegex(@"status code '(\d{3})'|HTTP (\d{3})")]
     private static partial Regex StatusRegex();
@@ -295,7 +330,12 @@ internal sealed partial class WebSocketClient : IDisposable
         }
     }
 
-    private async Task<string> ServeAsync(IWsConnection connection, CancellationToken ct)
+    /// <summary>
+    /// Serve one connection until it closes, is refused, or the token is due for a refresh. <paramref name="lastRefreshAt"/> is
+    /// the <see cref="_monotonic"/> time of the last proactive refresh of this supervisor (null: none yet), used so two proactive
+    /// refreshes are at least <see cref="Constants.WsTokenRefreshMinIntervalMs"/> apart.
+    /// </summary>
+    private async Task<string> ServeAsync(IWsConnection connection, double? lastRefreshAt, CancellationToken ct)
     {
         using var local = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var listen = ListenAsync(connection, local.Token);
@@ -303,11 +343,17 @@ internal sealed partial class WebSocketClient : IDisposable
         lock (_lock) rejected = _rejected.Task;
         var waiting = new List<Task> { listen, rejected };
 
-        var delay = Reconnect.SecondsUntilRefresh(_expiryProvider?.Invoke() ?? 0, _clock());
+        var next = Reconnect.NextRefreshWait(_expiryProvider?.Invoke() ?? 0, _clock());
         Task? refresh = null;
-        if (delay is not null)
+        if (next is { } first)
         {
-            refresh = _sleep(TimeSpan.FromSeconds(delay.Value), local.Token);
+            // The expiry can still be past (or inside the lead) right after a refresh: server did not extend it, or the local
+            // clock runs ahead. Wait out the rest of the minimum interval (socket kept open) instead of refreshing in a tight loop.
+            // Only the first wait needs it: a 24 h step is far longer than the interval.
+            var spaced = Reconnect.ApplyRefreshSpacing(first, Reconnect.RefreshSpacingWait(lastRefreshAt, _monotonic()));
+            if (spaced.Wait > first.Wait)
+                Log.Warn($"Token refresh is due again too soon after the last one; waiting {spaced.Wait:F1}s before refreshing");
+            refresh = WaitForRefreshAsync(spaced, local.Token);
             waiting.Add(refresh);
         }
 
@@ -335,6 +381,28 @@ internal sealed partial class WebSocketClient : IDisposable
         }
     }
 
+    /// <summary>
+    /// Completes when the token should be refreshed. Each wait is at most <see cref="Constants.WsTokenRefreshMaxWaitMs"/> (24 h):
+    /// when the refresh is further away it waits 24 h, then reads the expiry and the clock again and computes the remaining time
+    /// (no reconnect, no new token). If the expiry has become unknown by then, it waits until the connection ends (no proactive
+    /// refresh, like an unknown expiry at the start). A refresh up to 24 h away is one wait, exactly as before.
+    /// </summary>
+    private async Task WaitForRefreshAsync((double Wait, bool Due) next, CancellationToken ct)
+    {
+        while (true)
+        {
+            await _sleep(TimeSpan.FromSeconds(next.Wait), ct);
+            if (next.Due) return;
+            ct.ThrowIfCancellationRequested();
+            if (Reconnect.NextRefreshWait(_expiryProvider?.Invoke() ?? 0, _clock()) is not { } again)
+            {
+                await Task.Delay(Timeout.Infinite, ct);
+                return;
+            }
+            next = again;
+        }
+    }
+
     private void Fail(Exception error, TaskCompletionSource? ready)
     {
         _lastError = error;
@@ -345,12 +413,35 @@ internal sealed partial class WebSocketClient : IDisposable
 
     private double Backoff(int attempt) => Reconnect.BackoffDelay(attempt, _config.RetryDelayMs / 1000.0, jitter: _random());
 
+    /// <summary>
+    /// <see cref="Reconnect.ClassifyRejection"/> for the stored refusal frame, but a frame whose "code" is text that cannot be
+    /// decoded (a lone surrogate escape such as \ud800 makes GetString() throw) counts as a transient refusal with no Retry-After,
+    /// so the supervisor reconnects. Without this the exception left <see cref="SuperviseAsync"/> and the stream died silently.
+    /// (A "retryAfter" / "retry_after" that cannot be decoded is already ignored inside ClassifyRejection, so the kind read from
+    /// "code" stands: 401/403 still refresh once then fail, 429 still waits the RateLimitWait floor.)
+    /// Only the <see cref="IsUndecodable"/> exceptions are caught (never cancellation); the log has the exception type only, never
+    /// the frame. An Auth result means "code" was decoded, so <see cref="RejectionStatus"/> cannot throw.
+    /// </summary>
+    private static (RejectionKind Kind, double? RetryAfter) ClassifyRejectionSafe(JsonElement? rejection)
+    {
+        try
+        {
+            return Reconnect.ClassifyRejection(rejection);
+        }
+        catch (Exception ex) when (IsUndecodable(ex))
+        {
+            Log.Warn($"Refusal frame could not be decoded ({ex.GetType().Name}); treating it as a transient refusal");
+            return (RejectionKind.Transient, null);
+        }
+    }
+
     private async Task SuperviseAsync(TaskCompletionSource ready, CancellationToken ct)
     {
         TaskCompletionSource? pending = ready;
         var attempt = 0;
         var authRetried = false;
         var forceRefresh = false;
+        double? lastProactiveRefreshAt = null; // monotonic time; null until the first proactive refresh of this connect
         try
         {
             while (!_closing && !ct.IsCancellationRequested)
@@ -425,7 +516,7 @@ internal sealed partial class WebSocketClient : IDisposable
                     Emit(ConnectionState.Reconnected);
                 }
 
-                var reason = await ServeAsync(connection, ct);
+                var reason = await ServeAsync(connection, lastProactiveRefreshAt, ct);
                 await CloseConnectionAsync();
                 if (_closing || ct.IsCancellationRequested) return;
                 Emit(ConnectionState.Disconnected);
@@ -436,18 +527,19 @@ internal sealed partial class WebSocketClient : IDisposable
                 if (reason == "refresh")
                 {
                     forceRefresh = true; // the old token is about to expire: get a new one
+                    lastProactiveRefreshAt = _monotonic();
                     continue;
                 }
                 if (reason == "rejected")
                 {
                     JsonElement? rejection;
                     lock (_lock) rejection = _rejection;
-                    var (kind, retryAfter) = Reconnect.ClassifyRejection(rejection);
+                    var (kind, retryAfter) = ClassifyRejectionSafe(rejection);
                     if (kind == RejectionKind.Auth)
                     {
                         if (authRetried)
                         {
-                            Fail(AuthError(401), null);
+                            Fail(AuthError(RejectionStatus(rejection)), null);
                             return;
                         }
                         authRetried = true;
@@ -479,8 +571,35 @@ internal sealed partial class WebSocketClient : IDisposable
 
     // ── receive ──────────────────────────────────────────────
 
+    /// <summary>Record, log and announce the close the peer caused. Called once per connection (from <see cref="ListenAsync"/>).</summary>
+    private void NoteClosed(CloseInfo info)
+    {
+        _lastCloseInfo = info;
+        var detail = info.Describe();
+        var suffix = detail.Length == 0 ? "" : $" ({detail})";
+        if (info.IsNormal) Log.Info($"WebSocket connection closed{suffix}");
+        else Log.Warn($"WebSocket connection closed{suffix}");
+
+        var handler = OnClose;
+        if (handler is null) return;
+        try
+        {
+            handler(info);
+        }
+        catch (Exception ex)
+        {
+            Log.Debug($"Error in the OnClose handler: {ex.GetType().Name}");
+        }
+    }
+
+    // One rule with Reconnect.ClassifyRejection (shared there) and TradingWsClient.IsUndecodable (kept identical on purpose): the
+    // exceptions JsonElement.GetString() and the converters throw for text that cannot be decoded. Cancellation and every other
+    // error are NOT in this set.
+    private static bool IsUndecodable(Exception ex) => Reconnect.IsUndecodable(ex);
+
     private async Task ListenAsync(IWsConnection connection, CancellationToken ct)
     {
+        CloseInfo? closed = null;
         try
         {
             while (!ct.IsCancellationRequested)
@@ -488,8 +607,10 @@ internal sealed partial class WebSocketClient : IDisposable
                 var raw = await connection.ReceiveAsync(ct);
                 if (raw is null)
                 {
-                    Log.Info("WebSocket connection closed");
-                    return;
+                    // A transport may answer our own close with a close frame instead of cancelling the receive: that is
+                    // not the peer closing, so nothing is reported (same rule as the exception path below).
+                    if (!_closing && !ct.IsCancellationRequested) closed = connection.CloseInfo ?? new CloseInfo(0);
+                    break;
                 }
                 var message = Dispatch.Decode(raw);
                 if (message is null)
@@ -497,13 +618,24 @@ internal sealed partial class WebSocketClient : IDisposable
                     Log.Warn($"Received non-JSON message ({raw.Length} chars)");
                     continue;
                 }
-                var routes = Dispatch.RoutesOf(message.Value);
-                if (routes.Contains(Constants.WsRouteError))
+                try
                 {
-                    lock (_lock) _rejection = message;
-                    _rejected.TrySetResult();
+                    var routes = Dispatch.RoutesOf(message.Value);
+                    if (routes.Contains(Constants.WsRouteError))
+                    {
+                        lock (_lock) _rejection = message;
+                        _rejected.TrySetResult();
+                    }
+                    DispatchMessage(message.Value, routes);
                 }
-                DispatchMessage(message.Value, routes);
+                catch (Exception ex) when (IsUndecodable(ex))
+                {
+                    // FAIL CLOSED: a JSON string with a lone surrogate escape (\ud800) makes GetString() throw. Drop this one
+                    // frame and keep reading; an exception here would end the reader and report a 1006 the server never sent.
+                    // Length and exception type only: never the frame, the channel or a topic (it can hold an account number).
+                    Log.Warn($"Dropped a frame that could not be decoded ({raw.Length} chars, {ex.GetType().Name})");
+                    continue;
+                }
             }
         }
         catch (OperationCanceledException)
@@ -513,7 +645,11 @@ internal sealed partial class WebSocketClient : IDisposable
         catch (Exception ex)
         {
             Log.Error($"WebSocket listen error: {ex.GetType().Name}");
+            // No close frame arrived: the socket dropped. Only the peer's side counts; a local stop is not reported.
+            if (!ct.IsCancellationRequested) closed = new CloseInfo(CloseInfo.AbnormalClosure);
         }
+
+        if (closed is not null) NoteClosed(closed);
     }
 
     private void DispatchMessage(JsonElement message, List<string> routes)
@@ -522,6 +658,12 @@ internal sealed partial class WebSocketClient : IDisposable
         {
             Log.Warn($"Server refused a {Converter.ToStr(Converter.GetProp(message, "method"))} request on " +
                      $"{Converter.ToStr(Converter.GetProp(message, "channel"))}: {category}");
+        }
+        else if (Dispatch.AckPartialRejection(message) is { } partial)
+        {
+            // Only categories and counts: the server text can hold topic names (order/portfolio topics may carry an account number).
+            Log.Warn($"Server partly refused a {Converter.ToStr(Converter.GetProp(message, "method"))} request on " +
+                     $"{Converter.ToStr(Converter.GetProp(message, "channel"))}: {partial}");
         }
         foreach (var route in routes)
         {

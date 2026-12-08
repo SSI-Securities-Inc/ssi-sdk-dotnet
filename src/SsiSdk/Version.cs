@@ -2,6 +2,6 @@ namespace SsiSdk;
 
 public static class SdkVersion
 {
-    public const string Value = "3.3.2";
+    public const string Value = "3.4.2";
 }
 
