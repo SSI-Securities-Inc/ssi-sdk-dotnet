@@ -188,6 +188,13 @@ server come from the FastConnect source code of this version and are not confirm
   and an expiry already past (refresh now), behave as before.
 - The stream supervisor could refresh the token and reconnect in a tight loop when the expiry was still past (or within 60 s) right after a refresh. Two proactive
   refreshes are now at least 30 s apart (`Constants.WsTokenRefreshMinIntervalMs = 30_000`, monotonic clock): the next one waits out the rest, then refreshes. The first refresh after a connect is not delayed.
+- The market stream reader no longer stops on a frame whose text cannot be decoded (for example an undecodable `channel`, or an ack whose `status` / `message` / `method` cannot be decoded).
+  Before, the listener ended and `OnClose` reported 1006 although the server had not closed; now that one frame is dropped (no handler sees it) with one warning log line
+  (frame length and exception type only) and reading goes on. Details under Known limitations.
+- The stream supervisor no longer ends silently on a refusal frame (`@error`) whose `code` cannot be decoded: it logs one warning and reconnects, like for a 503 refusal frame;
+  an undecodable `retryAfter` / `retry_after` is ignored like a missing one. Before, there was no reconnect, no `Failed` state and `LastError` stayed `null`. Details under Known limitations.
+- The trading WebSocket reader no longer dies on undecodable text in a subscribe ack, a refusal frame or the `id` of any frame (no dead connection, no `OnClose`, no pending command failed by mistake).
+  Details under Known limitations.
 
 ### Deprecated
 - `[Obsolete]` (a compiler warning, not an error; an error with `TreatWarningsAsErrors`, see Upgrade notes) on properties the server does not send, which are always empty or `null`: `MarketIndexSummary.Index`, `MarketIndexSummary.Board`, `SecuritiesInfo.Index`,
