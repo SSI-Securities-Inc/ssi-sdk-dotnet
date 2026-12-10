@@ -18,6 +18,9 @@ internal sealed class Logger
 
     public static void SetLevel(LogLevel level) => s_globalLevel = level;
 
+    /// <summary>True when DEBUG lines are printed; callers check it before they build any DEBUG text.</summary>
+    public static bool IsDebugEnabled => s_globalLevel == LogLevel.Debug;
+
     public static void SetLevelFromString(string level)
     {
         s_globalLevel = level.ToUpperInvariant() switch

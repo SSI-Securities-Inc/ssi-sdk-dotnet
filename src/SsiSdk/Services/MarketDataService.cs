@@ -182,9 +182,6 @@ public sealed partial class MarketDataService
 
     // -- OHLC --------------------------------------------------------------
 
-    private static Task<List<OhlcData>> NotImplementedDownload() =>
-        Task.FromException<List<OhlcData>>(new NotImplementedException("OHLC download is not implemented yet"));
-
     private async Task<List<OhlcData>> GetOhlcAsync(
         string symbol, string timeframe, string? fromDate, string? toDate,
         int page, int size, CancellationToken ct)
@@ -229,10 +226,6 @@ public sealed partial class MarketDataService
         if (ascending) bars.Reverse();
         return bars;
     }
-
-    public Task<List<OhlcData>> DownloadOhlc1MinuteAsync(string symbol, CancellationToken ct = default) => NotImplementedDownload();
-
-    public Task<List<OhlcData>> DownloadOhlc1DayAsync(string symbol, CancellationToken ct = default) => NotImplementedDownload();
 
     public Task<List<OhlcData>> GetOhlc1MinuteAsync(string symbol, CancellationToken ct = default) =>
         GetOhlcAsync(symbol, Timeframe.Minute1, null, null, Constants.DefaultPage, Constants.DefaultSize, ct);

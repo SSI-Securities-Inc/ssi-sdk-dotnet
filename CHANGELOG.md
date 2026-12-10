@@ -31,8 +31,25 @@ server come from the FastConnect source code of this version and are not confirm
   signature (401006 / 401008 / 401013) the `TradingWsError` is thrown at once and the command is **not resent** in base64 (see Changed). If you relied on the base64-then-hex
   fallback, or on `auto` switching to base64 after a refusal, set `SignatureEncoding` yourself (`"hex"` matches the server; `"base64"` is still accepted and is never resent either).
   The message of the error thrown by `auto` changed (it no longer says "refused with a base64 and a hex signature"); branch on `ErrorCode`, not on the text.
+- **BREAKING (source and binary): `DownloadOhlc1MinuteAsync` and `DownloadOhlc1DayAsync` are removed**, with no alias. They never worked (they always threw `NotImplementedException`),
+  so no working code depends on them, but code that mentions them no longer compiles and a DLL built against 3.3.2 that calls them throws `MissingMethodException`.
+  Use the four download methods under Added. The `(string symbol, CancellationToken ct)` shape is gone too: the new methods take a destination directory.
 
 ### Added
+- **OHLC file download: four new `MarketDataService` methods** (`data.MarketData`). Each one asks the server for download links (`GET data/file`), downloads the Parquet files one after another into `destDir`
+  and returns `Task<List<OhlcFile>>`:
+  `DownloadOhlcByDateAsync(symbol, timeframe, date, destDir, overwrite = false, ct = default, options = null)`,
+  `DownloadOhlcByRangeAsync(symbol, timeframe, fromDate, toDate, destDir, overwrite = false, ct = default, options = null)`,
+  `DownloadOhlcByYearAsync(symbol, timeframe, year, destDir, overwrite = false, ct = default, options = null)` and
+  `DownloadOhlcDailyHistoryAsync(symbol, destDir, overwrite = false, ct = default, options = null)`.
+  `timeframe` is a `string`, `Timeframe.Minute1` (`"1m"`) or `Timeframe.Minute15` (`"15m"`); the 1d file comes only from `DownloadOhlcDailyHistoryAsync`. Files are whole: a 1m file is one week,
+  a 15m file one month, the 1d file the whole history, so a result can hold days outside the range you asked for. The SDK does not read Parquet. **Not verified against a live server**:
+  the behaviour comes from the FastConnect source code and from SDK-side checks, not from the deployed environment. Details, limits and errors: API_METHODS.md.
+- **`OhlcFile`** (`SsiSdk.Models`): `Path`, `Symbol`, `Timeframe`, `PeriodStart` (`DateOnly?`), `PeriodEnd` (`DateOnly?`, both null for 1d), `SizeBytes` (`long`), `AlreadyExisted` (`bool`).
+  It never holds the download link, the file token or a server header.
+- **`OhlcDownloadOptions`** (`SsiSdk.Models`): optional per-call limits `MaxFileBytes` (`long?`, default 2 GiB), `MaxRequests` (`int?`, default 60) and `FileDeadline` (`TimeSpan?`, default 30 minutes, for one file with its retries).
+- **`Config.DownloadHosts`** (`IReadOnlyList<string>`, default empty): extra hosts, besides the host of `ApiUrl`, that may receive a download request and the access token. Entries are `host` or `host:port`;
+  an IP literal is accepted only when listed. A bad value throws `ValidationException` on assignment.
 - **`Config.MaxGetRetries`** (see the DEFAULT CHANGE under Changed): integer 0-10, default 3, `0` turns GET retry off.
   A value outside 0-10 throws `ValidationException("MaxGetRetries must be between 0 and 10")` when it is assigned.
 - **`ForbiddenException`** (extends `AuthenticationException`): thrown for HTTP 403 on REST (for example `403100`, no scope) and for a 403
@@ -118,6 +135,7 @@ server come from the FastConnect source code of this version and are not confirm
 - `EquityAccountBalance` has five flags: `HasInterestLoan`, `HasOverdueFeeLoan`, `HasAdvanceCashT0`, `HasAdvanceCashT1`, `HasDividend`. For equity accounts the server currently sends
   `interestLoan`, `overdueFeeLoan`, `advancedCashT0`, `advancedCashT1` and `dividend` as `null` (or leaves them out), and the numeric properties then read `0`, the same as a real 0.
   A flag is `true` only when that response carried a number, so use it to tell "0" from "not provided". Types and defaults of the numeric properties are unchanged.
+- **DEBUG log of REST requests and responses (masked).** With `Config.LogLevel = "DEBUG"` the SDK prints one request line and one response line for every REST send (method, path, query, headers, body, status, time in ms, size, and the server request / trace id when it comes in an allowed header), for example `--> GET /api/v3/data/indexList query="accountNo=***345" headers={"Authorization":"Bearer [redacted]"} body=- size=0`. Nothing extra is printed, and no masking work is done, at any other level (the default is `INFO`). In an OHLC file download every request is printed on its own with the tags `[seg i/N]` (list step), `[file k/M]` (file `k` of the `M` files of that list step that still have to be downloaded) and ` try=k` (from the second attempt). The list step (`GET data/file`) is printed in full, masked (`dataLink` is always `[redacted]`); the download step (`GET data/download`) prints metadata only (method, path, status, size, time): no query, headers, body, link or file name. Masking happens before anything reaches the logger: headers outside an allowlist show only their name, `Authorization` shows `Bearer [redacted]`; passwords, API key and secret, tokens, OTP / PIN, signatures, cookies, customer identifiers, `clientId`, `deviceId` and `username` become `[redacted]`; account numbers keep the last 3 characters (`***789`); the bodies of the authentication, refresh and request-OTP calls are `[redacted: auth body]`; `code` is masked only in request bodies under `/api/v3/trading`. It fails closed: when masking fails, takes more than 250 ms, or the JSON is nested deeper than 64 levels or is not well-formed, the field prints `[redacted: unable to log body]` (or the headers / query twin) instead of the raw value. Each body, query and header field is cut to 4096 bytes after masking (` [truncated N bytes]`), and a body above 4 MiB is skipped. Business data (prices, quantities, balances, order contents) is not masked. **DEBUG logs contain business data such as order contents and balances even though secrets are masked; do not enable DEBUG in production, and treat DEBUG logs as sensitive.** Masking is best effort; see the known limits in AGENT.md section 2.4 (JSON nested as a string four or more times, or three or more times in a query string; broken JSON embedded in text that does not start with `{` or `[`, an account number in a URL path or a bare token in free text, full-width key names, keys such as `bankAccount` and `myaccount` that are not masked, over-masking such as `tokenType`, and the loss of the body of malformed JSON because of fail closed).
 
 ### Changed
 - **DEFAULT CHANGE: REST GET requests are retried by default.** A GET is now retried up to 3 times (at most 4 calls) on HTTP 502 / 503 / 504, on network-level connection errors
@@ -160,8 +178,8 @@ server come from the FastConnect source code of this version and are not confirm
   there is a small difference: a reconnect delay with base 0 and an attempt count of 1024 or more used to be `NaN` and is now the 50 ms floor; a GET retry number of 0 or less (not reachable through the SDK) now gives the first step (500 ms) instead of 5000 ms.
 - **Batch limits.** The SDK default `Config.MaxBatchOrders` is **20** (unchanged). The server code default (`OrderConfig.MaxBatchOrderCount`) is **50**, set per environment, and the production value is not confirmed. Set `MaxBatchOrders` yourself if you need another size.
   Whether the SDK default should change is left to the person with authority and has not been decided. The XML docs that said "the server default is 20" were corrected.
-- `DownloadOhlc1MinuteAsync` / `DownloadOhlc1DayAsync` stay unimplemented and still throw `NotImplementedException`. The old note "the server has no `data/file` endpoint" was wrong: the server has `GET data/file` (`MarketController.cs`) and `GET data/download`
-  (`FileDownloadController.cs`); this SDK does not support them yet.
+- The old note "the server has no `data/file` endpoint" was wrong: the server has `GET data/file` and `GET data/download`. This release uses them for the four new download methods (see Added);
+  `DownloadOhlc1MinuteAsync` / `DownloadOhlc1DayAsync` are removed (see Removed).
 - Documentation of stream payloads: `OrderStatusMessage.Message` is always `rejectReason` (same as `RejectReason`; the server text of `errorMessage` is in `ErrorMessage`); `OrderStatusMessage.ErrorCode` is always empty on the server side today;
   a candle (`IntervalMessage`) always has `Type = trade`, index candles included. The stream WebSocket does not enforce a frame size limit (the SDK splits requests under 4000 bytes as a precaution); the server does not send `retryAfter`;
   a reconnect does not replay missed messages (the SDK only re-subscribes your topics, and the trading WebSocket does not reconnect or resume, so fetch a snapshot over REST after a reconnect).
@@ -172,6 +190,7 @@ server come from the FastConnect source code of this version and are not confirm
   `auto` no longer remembers an encoding between commands (it is always hex). Before, `auto` signed in base64, resent the command once in hex (new id and timestamp) on those codes,
   and kept hex for the next commands. `SignatureEncoding = "hex"` and `"base64"` are unchanged (one frame, never resent). REST was not affected: it always signs in hex and never re-signs or resends.
 - Version: `SsiSdk.csproj` and `Version.cs` are 3.4.2.
+- **Security: errors of the OHLC list step (`GET data/file`) carry no link or token.** `ApiException.ResponseBody` of such an error now keeps only `code` and `msg` / `message` (a text value or a number; any other type, the file entries and the links are dropped). In `msg` / `message`, cut to 4096 characters first, every URL (any scheme, also percent-encoded), the download path, `token=...` and `Bearer ...` are masked (`***`, `token=***`, `Bearer ***`). A non-JSON error text and every response header value kept on the exception (`Headers`) are masked the same way. When masking a text fails, that text becomes `[redacted]`; when the reduction of the answer itself fails, or the answer is not a JSON object, `ResponseBody` is null (fail closed). A successful list answer is returned as received. If your code read other fields of `ResponseBody` for this call, they are no longer there.
 
 ### Fixed
 - A `{"code":403}` refusal frame on the stream WebSocket was reported with status 401 (hard-coded); it is now 403 (see Changed).
@@ -201,7 +220,9 @@ server come from the FastConnect source code of this version and are not confirm
   `SecuritiesSummary.Ceiling`, `SecuritiesSummary.Floor` and `SecuritiesSummary.RefPrice`. For ceiling, floor and reference price use `GetMasterDataAsync` (`MasterData.Ceiling`, `Floor`, `RefPrice`). Nothing is removed (removal is for a major version).
 
 ### Removed
-- Nothing that was in a published release (3.3.2 and earlier). For completeness: while this release was being built, 64-bit twins were first added and then dropped again, so they are **not** part of 3.4.2: `Order.OsQuantityLong`
+- **BREAKING: `DownloadOhlc1MinuteAsync` and `DownloadOhlc1DayAsync`** (`MarketDataService`). They were in 3.3.2 and earlier but always threw `NotImplementedException`. There is no alias; use
+  `DownloadOhlcByDateAsync`, `DownloadOhlcByRangeAsync`, `DownloadOhlcByYearAsync` or `DownloadOhlcDailyHistoryAsync` (see Added and Upgrade notes).
+- Nothing else that was in a published release (3.3.2 and earlier). For completeness: while this release was being built, 64-bit twins were first added and then dropped again, so they are **not** part of 3.4.2: `Order.OsQuantityLong`
   (the server order book has no `osQuantity`, so it was always null) and the five `MarketIndexSummary.Total*StockLong` (`TotalAdvanceStockLong`, `TotalDeclineStockLong`, `TotalSteadyStockLong`, `TotalCeilingStockLong`,
   `TotalFloorStockLong`: they count symbols, which cannot exceed `int`). Code written against an unreleased build that used them must switch to the `int` properties (`MarketIndexSummary.TotalAdvanceStock` and so on).
   `OrderStatusMessage.OsQuantityLong` (stream) is kept.
@@ -461,5 +482,5 @@ server come from the FastConnect source code of this version and are not confirm
 - The Python integration suite (`tests/integration`) and `tools/gen_api_methods.py`; `API_METHODS.md` is maintained by hand.
 
 ### Not implemented (by design, pending decisions)
-- Bulk OHLC download (`DownloadOhlc*`: the server has no `data/file` endpoint yet). (Superseded in 3.4.2: the server does have `GET data/file` and `GET data/download`; the SDK still does not support them and `DownloadOhlc*` still throw `NotImplementedException`. See 3.4.2 above.)
+- Bulk OHLC download (`DownloadOhlc*`: the server has no `data/file` endpoint yet). (Superseded in 3.4.2: the server does have `GET data/file` and `GET data/download`; 3.4.2 adds four download methods for them and removes `DownloadOhlc1MinuteAsync` / `DownloadOhlc1DayAsync`. See 3.4.2 above.)
 - `fcoEvent` streaming. (Superseded in 3.4.2: `StreamingType.FCOOrder` exists with the value `fcoEvent` (it was `fcoOrderEvent` before 3.4.2). See 3.4.2 above.)
