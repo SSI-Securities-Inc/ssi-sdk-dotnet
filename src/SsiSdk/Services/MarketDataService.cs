@@ -25,10 +25,21 @@ public sealed partial class MarketDataService
 
     // -- shared helpers (internal for tests) -------------------------------
 
-    /// <summary>Rows of a list endpoint. A bare array, the 204 marker (no rows) and <c>{"data": [...]}</c> are accepted.</summary>
+    /// <summary>
+    /// Rows of a list endpoint. A bare array, the 204 marker (no rows) and <c>{"data": [...]}</c> are accepted.
+    /// An object body whose <c>code</c> is present and is not 200 or 204 (after Trim) is an API error, even when
+    /// <c>data</c> holds rows or is empty (fail closed).
+    /// </summary>
     internal static List<JsonElement> Rows(JsonElement data, string what)
     {
         if (data.ValueKind == JsonValueKind.Array) return Converter.GetArray(data);
+        if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("code", out var code)
+            && code.ValueKind != JsonValueKind.Null)
+        {
+            var text = Converter.ToStr(code).Trim();
+            if (text != "200" && text != "204")
+                throw new ApiException($"Error code in response while reading {what}", text.Length <= 32 ? text : string.Empty);
+        }
         if (Converter.IsNoContent(data)) return [];
         if (data.ValueKind == JsonValueKind.Object)
         {
@@ -171,9 +182,6 @@ public sealed partial class MarketDataService
 
     // -- OHLC --------------------------------------------------------------
 
-    private static Task<List<OhlcData>> NotImplementedDownload() =>
-        Task.FromException<List<OhlcData>>(new NotImplementedException("OHLC download is not implemented yet"));
-
     private async Task<List<OhlcData>> GetOhlcAsync(
         string symbol, string timeframe, string? fromDate, string? toDate,
         int page, int size, CancellationToken ct)
@@ -218,10 +226,6 @@ public sealed partial class MarketDataService
         if (ascending) bars.Reverse();
         return bars;
     }
-
-    public Task<List<OhlcData>> DownloadOhlc1MinuteAsync(string symbol, CancellationToken ct = default) => NotImplementedDownload();
-
-    public Task<List<OhlcData>> DownloadOhlc1DayAsync(string symbol, CancellationToken ct = default) => NotImplementedDownload();
 
     public Task<List<OhlcData>> GetOhlc1MinuteAsync(string symbol, CancellationToken ct = default) =>
         GetOhlcAsync(symbol, Timeframe.Minute1, null, null, Constants.DefaultPage, Constants.DefaultSize, ct);
@@ -315,6 +319,7 @@ public sealed partial class MarketDataService
     {
         Validate.RequireNonEmpty(index, "index");
         Validate.RequireNonEmpty(tradingDate, "tradingDate");
+        Validate.ParseDateArg(tradingDate, "tradingDate");
         return GetIndexSummaryCoreAsync(index, null, tradingDate, ct);
     }
 
@@ -328,6 +333,7 @@ public sealed partial class MarketDataService
     {
         Validate.RequireNonEmpty(board, "board");
         Validate.RequireNonEmpty(tradingDate, "tradingDate");
+        Validate.ParseDateArg(tradingDate, "tradingDate");
         return GetIndexSummaryCoreAsync(null, board, tradingDate, ct);
     }
 

@@ -94,6 +94,20 @@ public sealed class StreamingService
         set => _ws.OnState = value;
     }
 
+    /// <summary>
+    /// Called once each time the server ends the connection (a close frame, or a drop without one: code 1006); not for a
+    /// close you start yourself. Errors it throws are logged, never propagated.
+    /// The reason is the server's text and not a contract: do not branch on its wording.
+    /// </summary>
+    public Action<CloseInfo>? OnClose
+    {
+        get => _ws.OnClose;
+        set => _ws.OnClose = value;
+    }
+
+    /// <summary>The code and reason of the last close the server sent; null before any (and after a new connect).</summary>
+    public CloseInfo? LastCloseInfo => _ws.LastCloseInfo;
+
     public void SetOnData(Action<object>? callback) => OnData = callback;
 
     public void SetOnTrading(Action<object>? callback) => OnTrading = callback;

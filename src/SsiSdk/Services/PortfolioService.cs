@@ -33,56 +33,76 @@ public sealed class PortfolioService
     private async Task<JsonElement> GetBalanceAsync(string accountNo, CancellationToken ct) =>
         Converter.Payload(await _rest.GetAsync(Constants.EpAccountBalance, BalanceParams(accountNo), ct: ct));
 
-    /// <summary>Equity positions, or null when the account has none.</summary>
-    public async Task<List<EquityPosition>?> GetEquityPositionsAsync(string accountNo, CancellationToken ct = default)
+    /// <summary>
+    /// Equity positions, or null when the account has none.
+    /// <paramref name="querySummary"/> (default true) is sent to the server as is.
+    /// </summary>
+    public async Task<List<EquityPosition>?> GetEquityPositionsAsync(string accountNo, CancellationToken ct = default, bool querySummary = true)
     {
         Validate.RequireNonEmpty(accountNo, "accountNo");
-        return (await GetPositionsAsync(accountNo, ct)).Equity;
+        return (await GetPositionsAsync(accountNo, querySummary, ct)).Equity;
     }
 
-    public async Task<List<DerivativePosition>> GetOpenDerivativePositionsAsync(string accountNo, CancellationToken ct = default)
+    /// <summary><paramref name="querySummary"/> (default true) is sent to the server as is.</summary>
+    public async Task<List<DerivativePosition>> GetOpenDerivativePositionsAsync(string accountNo, CancellationToken ct = default, bool querySummary = true)
     {
         Validate.RequireNonEmpty(accountNo, "accountNo");
-        return (await GetPositionsAsync(accountNo, ct)).Derivative?.OpenPositions ?? [];
+        return (await GetPositionsAsync(accountNo, querySummary, ct)).Derivative?.OpenPositions ?? [];
     }
 
-    public async Task<List<DerivativePosition>> GetClosedDerivativePositionsAsync(string accountNo, CancellationToken ct = default)
+    /// <summary><paramref name="querySummary"/> (default true) is sent to the server as is.</summary>
+    public async Task<List<DerivativePosition>> GetClosedDerivativePositionsAsync(string accountNo, CancellationToken ct = default, bool querySummary = true)
     {
         Validate.RequireNonEmpty(accountNo, "accountNo");
-        return (await GetPositionsAsync(accountNo, ct)).Derivative?.ClosedPositions ?? [];
+        return (await GetPositionsAsync(accountNo, querySummary, ct)).Derivative?.ClosedPositions ?? [];
     }
 
-    /// <summary>Open and closed derivative positions, or null when the account has none.</summary>
-    public async Task<AllDerivativePosition?> GetDerivativePositionsAsync(string accountNo, CancellationToken ct = default)
+    /// <summary>
+    /// Open and closed derivative positions, or null when the account has none.
+    /// <paramref name="querySummary"/> (default true) is sent to the server as is.
+    /// </summary>
+    public async Task<AllDerivativePosition?> GetDerivativePositionsAsync(string accountNo, CancellationToken ct = default, bool querySummary = true)
     {
         Validate.RequireNonEmpty(accountNo, "accountNo");
-        return (await GetPositionsAsync(accountNo, ct)).Derivative;
+        return (await GetPositionsAsync(accountNo, querySummary, ct)).Derivative;
     }
 
-    private async Task<Position> GetPositionsAsync(string accountNo, CancellationToken ct)
+    private async Task<Position> GetPositionsAsync(string accountNo, bool querySummary, CancellationToken ct)
     {
-        var data = await _rest.GetAsync(Constants.EpPositions, PositionsParams(accountNo), ct: ct);
+        var data = await _rest.GetAsync(Constants.EpPositions, PositionsParams(accountNo, querySummary), ct: ct);
         return Position.FromJson(Converter.Payload(data), accountNo);
     }
 
-    public async Task<List<Order>> GetTodayOrdersAsync(string accountNo, CancellationToken ct = default)
+    /// <summary>
+    /// Today's orders. <paramref name="symbol"/> and <paramref name="orderStatus"/> are sent only when they
+    /// have a value, and the server applies them.
+    /// </summary>
+    public async Task<List<Order>> GetTodayOrdersAsync(
+        string accountNo, CancellationToken ct = default, string? symbol = null, string? orderStatus = null)
     {
         Validate.RequireNonEmpty(accountNo, "accountNo");
         var today = IdGenerator.TodayDateStr();
-        return await GetOrdersAsync(accountNo, today, today, ct);
+        return await GetOrdersAsync(accountNo, today, today, symbol, orderStatus, ct);
     }
 
-    public async Task<List<Order>> GetHistoricalOrdersAsync(string accountNo, string fromDate, string toDate, CancellationToken ct = default)
+    /// <summary>
+    /// Orders between two dates. <paramref name="symbol"/> and <paramref name="orderStatus"/> are sent only when
+    /// they have a value, and the server applies them.
+    /// </summary>
+    public async Task<List<Order>> GetHistoricalOrdersAsync(
+        string accountNo, string fromDate, string toDate, CancellationToken ct = default,
+        string? symbol = null, string? orderStatus = null)
     {
         Validate.RequireNonEmpty(accountNo, "accountNo");
         Validate.RequireNonEmpty(fromDate, "fromDate");
         Validate.RequireNonEmpty(toDate, "toDate");
-        return await GetOrdersAsync(accountNo, fromDate, toDate, ct);
+        return await GetOrdersAsync(accountNo, fromDate, toDate, symbol, orderStatus, ct);
     }
 
-    private async Task<List<Order>> GetOrdersAsync(string accountNo, string fromDate, string toDate, CancellationToken ct)
+    private async Task<List<Order>> GetOrdersAsync(
+        string accountNo, string fromDate, string toDate, string? symbol, string? orderStatus, CancellationToken ct)
     {
-        var data = await _rest.GetAsync(Constants.EpOrderHistory, OrderBookParams(accountNo, fromDate, toDate), ct: ct);
+        var data = await _rest.GetAsync(Constants.EpOrderHistory, OrderBookParams(accountNo, fromDate, toDate, symbol, orderStatus), ct: ct);
         return OrderBook.FromJson(data).Orders;
     }
 
@@ -106,17 +126,25 @@ public sealed class PortfolioService
     private List<KeyValuePair<string, string>> BalanceParams(string accountNo) =>
         [new("clientId", _clientId), new("accountNo", accountNo)];
 
-    private List<KeyValuePair<string, string>> PositionsParams(string accountNo) =>
-        [new("clientId", _clientId), new("accountNo", accountNo), new("querySummary", "true")];
+    private List<KeyValuePair<string, string>> PositionsParams(string accountNo, bool querySummary = true) =>
+        [new("clientId", _clientId), new("accountNo", accountNo), new("querySummary", querySummary ? "true" : "false")];
 
-    internal static List<KeyValuePair<string, string>> OrderBookParams(string accountNo, string fromDate, string toDate) =>
-    [
-        new("accountNo", accountNo),
-        new("from", fromDate),
-        new("to", toDate),
-        new("pageIndex", Constants.DefaultPage.ToString()),
-        new("pageSize", Constants.DefaultSize.ToString()),
-    ];
+    internal static List<KeyValuePair<string, string>> OrderBookParams(
+        string accountNo, string fromDate, string toDate, string? symbol = null, string? orderStatus = null)
+    {
+        var query = new List<KeyValuePair<string, string>>
+        {
+            new("accountNo", accountNo),
+            new("from", fromDate),
+            new("to", toDate),
+            new("pageIndex", Constants.DefaultPage.ToString()),
+            new("pageSize", Constants.DefaultSize.ToString()),
+        };
+        // Optional filters: absent (or blank) keeps the request exactly as before. Values are URL-encoded by RestClient.
+        if (!string.IsNullOrWhiteSpace(symbol)) query.Add(new("symbol", symbol.Trim()));
+        if (!string.IsNullOrWhiteSpace(orderStatus)) query.Add(new("orderStatus", orderStatus.Trim()));
+        return query;
+    }
 
     private static List<KeyValuePair<string, string>> PpmmrParams(string accountNo) => [new("accountNo", accountNo)];
 }

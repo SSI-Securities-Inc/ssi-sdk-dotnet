@@ -21,6 +21,10 @@ internal static class MarketParse
     public static decimal DecOr0(JsonElement el, string name) => Converter.ToDecimal(Converter.GetProp(el, name));
     public static int Int(JsonElement el, string name) => Converter.ToInt(Converter.GetProp(el, name));
     public static int? OptInt(JsonElement el, string name) => Converter.ToOptInt(Converter.GetProp(el, name));
+    /// <summary>64-bit value, no clamp; null, missing or invalid gives 0.</summary>
+    public static long Long(JsonElement el, string name) => Converter.ToInt64(Converter.GetProp(el, name));
+    /// <summary>64-bit value, no clamp; null, missing or invalid stays null.</summary>
+    public static long? OptLong(JsonElement el, string name) => Converter.ToOptInt64(Converter.GetProp(el, name));
     public static string Str(JsonElement el, string name) => Converter.ToStr(Converter.GetProp(el, name));
     public static string? OptStr(JsonElement el, string name) => Converter.ToOptStr(Converter.GetProp(el, name));
 }
@@ -36,6 +40,9 @@ public sealed class OhlcData
     public int Volume { get; set; }
     public decimal Value { get; set; }
 
+    /// <summary><see cref="Volume"/> without the int clamp (<see cref="Volume"/> stops at <see cref="int.MaxValue"/>).</summary>
+    public long VolumeLong { get; set; }
+
     internal static OhlcData FromJson(JsonElement el) => new()
     {
         Symbol = MarketParse.Str(el, "symbol"),
@@ -45,10 +52,56 @@ public sealed class OhlcData
         LowPrice = MarketParse.DecOr0(el, "low"),
         ClosePrice = MarketParse.DecOr0(el, "close"),
         Volume = MarketParse.Int(el, "volume"),
+        VolumeLong = MarketParse.Long(el, "volume"),
         Value = MarketParse.DecOr0(el, "value"),
     };
 
     internal static List<OhlcData> FromRows(IEnumerable<JsonElement> rows) => rows.Select(FromJson).ToList();
+}
+
+/// <summary>
+/// Optional limits for one call of the OHLC download methods. A null property keeps the default
+/// (<see cref="MaxFileBytes"/> 2 GiB, <see cref="MaxRequests"/> 60, <see cref="FileDeadline"/> 30 minutes).
+/// A value that is not positive (or a <see cref="FileDeadline"/> above about 24 days) is a ValidationException.
+/// </summary>
+public sealed class OhlcDownloadOptions
+{
+    /// <summary>Largest size of one file in bytes. Default 2 GiB.</summary>
+    public long? MaxFileBytes { get; init; }
+
+    /// <summary>Most GET data/file requests the call may need (1m splits a range in 2-month pieces). Default 60.</summary>
+    public int? MaxRequests { get; init; }
+
+    /// <summary>Total time allowed for ONE file, retries included; running out is a final error, never retried. Default 30 minutes.</summary>
+    public TimeSpan? FileDeadline { get; init; }
+}
+
+/// <summary>
+/// One OHLC Parquet file written by the download methods (or already present and skipped).
+/// It never holds the download link, the file token or any server header.
+/// </summary>
+public sealed class OhlcFile
+{
+    /// <summary>Absolute path of the file (canonical, inside the destination directory).</summary>
+    public string Path { get; set; } = string.Empty;
+
+    /// <summary>Upper-case symbol.</summary>
+    public string Symbol { get; set; } = string.Empty;
+
+    /// <summary>"1m", "15m" or "1d" (see <see cref="SsiSdk.Timeframe"/>).</summary>
+    public string Timeframe { get; set; } = string.Empty;
+
+    /// <summary>First day the FILE covers (not the range that was asked for). Null for the 1d history file.</summary>
+    public DateOnly? PeriodStart { get; set; }
+
+    /// <summary>Last day the FILE covers (1m: the Sunday of the week, 15m: the last day of the month). Null for the 1d history file.</summary>
+    public DateOnly? PeriodEnd { get; set; }
+
+    /// <summary>Bytes written, or the size of the existing file when <see cref="AlreadyExisted"/>.</summary>
+    public long SizeBytes { get; set; }
+
+    /// <summary>True when the file was already there and skipped (overwrite was false), false when it was just downloaded.</summary>
+    public bool AlreadyExisted { get; set; }
 }
 
 public sealed class MarketIndexes
@@ -71,7 +124,12 @@ public sealed class MarketIndexes
 
 public sealed class MarketIndexSummary
 {
+    /// <summary>The server does not send this field on index summary rows, so it is always <c>""</c>. Take the index from your request.</summary>
+    [Obsolete("The server does not send this field; it is always empty.")]
     public string Index { get; set; } = string.Empty;
+
+    /// <summary>The server does not send this field on index summary rows, so it is always <c>""</c>.</summary>
+    [Obsolete("The server does not send this field; it is always empty.")]
     public string Board { get; set; } = string.Empty;
     public string TradingDate { get; set; } = string.Empty;
     public int TotalTrade { get; set; }
@@ -99,6 +157,19 @@ public sealed class MarketIndexSummary
     public decimal? NetPurchasesForeignVolume { get; set; }
     public decimal? NetPurchasesForeignValue { get; set; }
 
+    // The int totals above clamp at int.MaxValue; these carry the exact 64-bit value (null or missing gives 0).
+    /// <summary><see cref="TotalTrade"/> without the int clamp.</summary>
+    public long TotalTradeLong { get; set; }
+    /// <summary><see cref="TotalMatch"/> without the int clamp.</summary>
+    public long TotalMatchLong { get; set; }
+    /// <summary><see cref="TotalDeal"/> without the int clamp.</summary>
+    public long TotalDealLong { get; set; }
+    /// <summary><see cref="TotalPropBuy"/> without the int clamp.</summary>
+    public long TotalPropBuyLong { get; set; }
+    /// <summary><see cref="TotalPropSell"/> without the int clamp.</summary>
+    public long TotalPropSellLong { get; set; }
+
+#pragma warning disable CS0618 // reads the obsolete Index/Board on purpose (kept for compatibility)
     internal static MarketIndexSummary FromJson(JsonElement el) => new()
     {
         Index = MarketParse.Str(el, "index"),
@@ -128,7 +199,13 @@ public sealed class MarketIndexSummary
         TotalSellForeignValue = MarketParse.Dec(el, "totalSellForeignValue"),
         NetPurchasesForeignVolume = MarketParse.Dec(el, "netPurchasesForeignVolume"),
         NetPurchasesForeignValue = MarketParse.Dec(el, "netPurchasesForeignValue"),
+        TotalTradeLong = MarketParse.Long(el, "totalTrade"),
+        TotalMatchLong = MarketParse.Long(el, "totalMatch"),
+        TotalDealLong = MarketParse.Long(el, "totalDeal"),
+        TotalPropBuyLong = MarketParse.Long(el, "totalPropBuy"),
+        TotalPropSellLong = MarketParse.Long(el, "totalPropSell"),
     };
+#pragma warning restore CS0618
 
     internal static List<MarketIndexSummary> FromRows(IEnumerable<JsonElement> rows) => rows.Select(FromJson).ToList();
 }
@@ -137,6 +214,9 @@ public sealed class SecuritiesInfo
 {
     public string Symbol { get; set; } = string.Empty;
     public string? Board { get; set; }
+
+    /// <summary>The server does not send this field on securities info rows, so it is always <c>""</c>.</summary>
+    [Obsolete("The server does not send this field; it is always empty.")]
     public string Index { get; set; } = string.Empty;
     public string SymbolNameVi { get; set; } = string.Empty;
     public string SymbolNameEn { get; set; } = string.Empty;
@@ -160,6 +240,10 @@ public sealed class SecuritiesInfo
     public decimal? SettlementPrice { get; set; }
     public string? StockType { get; set; }
 
+    /// <summary><see cref="ListedShares"/> without the int clamp (<see cref="ListedShares"/> stops at <see cref="int.MaxValue"/>). Null when the server did not send it or it is not a number.</summary>
+    public long? ListedSharesLong { get; set; }
+
+#pragma warning disable CS0618 // reads the obsolete Index on purpose (kept for compatibility)
     internal static SecuritiesInfo FromJson(JsonElement el) => new()
     {
         Symbol = MarketParse.Str(el, "symbol"),
@@ -182,7 +266,9 @@ public sealed class SecuritiesInfo
         OpenInterest = MarketParse.Dec(el, "openInterest"),
         SettlementPrice = MarketParse.Dec(el, "settlementPrice"),
         StockType = MarketParse.OptStr(el, "stockType"),
+        ListedSharesLong = MarketParse.OptLong(el, "listedShare"),
     };
+#pragma warning restore CS0618
 
     internal static List<SecuritiesInfo> FromRows(IEnumerable<JsonElement> rows) => rows.Select(FromJson).ToList();
 }
@@ -214,10 +300,38 @@ public sealed class SecuritiesSummary
     public decimal TotalDealValue { get; set; }
     public decimal OpenInterest { get; set; }
     public decimal SettlementPrice { get; set; }
+
+    /// <summary>The server does not send this field on securities summary rows, so it is always <c>null</c>. Ceiling price is in <see cref="MasterData.Ceiling"/>.</summary>
+    [Obsolete("The server does not send this field; it is always null. Use MasterData.Ceiling.")]
     public decimal? Ceiling { get; set; }
+
+    /// <summary>The server does not send this field on securities summary rows, so it is always <c>null</c>. Floor price is in <see cref="MasterData.Floor"/>.</summary>
+    [Obsolete("The server does not send this field; it is always null. Use MasterData.Floor.")]
     public decimal? Floor { get; set; }
+
+    /// <summary>The server does not send this field on securities summary rows, so it is always <c>null</c>. Reference price is in <see cref="MasterData.RefPrice"/>.</summary>
+    [Obsolete("The server does not send this field; it is always null. Use MasterData.RefPrice.")]
     public decimal? RefPrice { get; set; }
 
+    // The int totals above clamp at int.MaxValue; these carry the exact 64-bit value (null or missing gives 0).
+    /// <summary><see cref="TotalMatch"/> without the int clamp.</summary>
+    public long TotalMatchLong { get; set; }
+    /// <summary><see cref="TotalBuy"/> without the int clamp.</summary>
+    public long TotalBuyLong { get; set; }
+    /// <summary><see cref="TotalSell"/> without the int clamp.</summary>
+    public long TotalSellLong { get; set; }
+    /// <summary><see cref="TotalForeignBuy"/> without the int clamp.</summary>
+    public long TotalForeignBuyLong { get; set; }
+    /// <summary><see cref="TotalForeignSell"/> without the int clamp.</summary>
+    public long TotalForeignSellLong { get; set; }
+    /// <summary><see cref="RemainForeignRoom"/> without the int clamp.</summary>
+    public long RemainForeignRoomLong { get; set; }
+    /// <summary><see cref="TotalForeignRoom"/> without the int clamp.</summary>
+    public long TotalForeignRoomLong { get; set; }
+    /// <summary><see cref="TotalDeal"/> without the int clamp.</summary>
+    public long TotalDealLong { get; set; }
+
+#pragma warning disable CS0618 // reads the obsolete Ceiling/Floor/RefPrice on purpose (kept for compatibility)
     internal static SecuritiesSummary FromJson(JsonElement el) => new()
     {
         Symbol = MarketParse.Str(el, "symbol"),
@@ -248,7 +362,16 @@ public sealed class SecuritiesSummary
         Ceiling = MarketParse.Dec(el, "ceiling"),
         Floor = MarketParse.Dec(el, "floor"),
         RefPrice = MarketParse.Dec(el, "refPrice"),
+        TotalMatchLong = MarketParse.Long(el, "totalMatch"),
+        TotalBuyLong = MarketParse.Long(el, "totalBuy"),
+        TotalSellLong = MarketParse.Long(el, "totalSell"),
+        TotalForeignBuyLong = MarketParse.Long(el, "totalForeignBuy"),
+        TotalForeignSellLong = MarketParse.Long(el, "totalForeignSell"),
+        RemainForeignRoomLong = MarketParse.Long(el, "remainForeignRoom"),
+        TotalForeignRoomLong = MarketParse.Long(el, "totalForeignRoom"),
+        TotalDealLong = MarketParse.Long(el, "totalDeal"),
     };
+#pragma warning restore CS0618
 
     internal static List<SecuritiesSummary> FromRows(IEnumerable<JsonElement> rows) => rows.Select(FromJson).ToList();
 }

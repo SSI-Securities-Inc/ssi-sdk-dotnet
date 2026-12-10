@@ -156,6 +156,20 @@ public sealed class StreamClient : IDisposable
         set => _wsClient.OnState = value;
     }
 
+    /// <summary>
+    /// Called once each time the server ends the connection (a close frame, or a drop without one: code 1006); not for a
+    /// close you start yourself (<see cref="DisconnectAsync"/>, token refresh). Errors it throws are logged, never propagated.
+    /// The reason is the server's text and not a contract: do not branch on its wording.
+    /// </summary>
+    public Action<CloseInfo>? OnClose
+    {
+        get => _wsClient.OnClose;
+        set => _wsClient.OnClose = value;
+    }
+
+    /// <summary>The code and reason of the last close the server sent; null before any (and after a new <see cref="ConnectAsync"/>).</summary>
+    public CloseInfo? LastCloseInfo => _wsClient.LastCloseInfo;
+
     /// <summary>Blocks until the client stops; <paramref name="timeoutMs"/> (milliseconds) bounds the wait, null waits forever.</summary>
     public Task WaitAsync(int? timeoutMs = null) => _wsClient.WaitAsync(timeoutMs);
 

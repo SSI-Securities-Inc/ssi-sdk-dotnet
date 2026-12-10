@@ -35,6 +35,19 @@ public class AuthenticationException : SsiException
         : base(message, code, statusCode, responseBody, innerException, headers) { }
 }
 
+/// <summary>
+/// HTTP 403: the token is valid but the API key has no permission for this call (for example it lacks the scope).
+/// Still an <see cref="AuthenticationException"/>, so existing <c>catch (AuthenticationException)</c> blocks keep working;
+/// catch this type first to tell it apart from a 401 (token missing, expired or rejected). The message is the server's text.
+/// </summary>
+public class ForbiddenException : AuthenticationException
+{
+    public ForbiddenException(string message, string code = "", int statusCode = 403,
+        Dictionary<string, JsonElement>? responseBody = null, Exception? innerException = null,
+        IReadOnlyDictionary<string, string>? headers = null)
+        : base(message, code, statusCode, responseBody, innerException, headers) { }
+}
+
 /// <summary>The Smart OTP push is still waiting for the user to approve it. Call again with the same transaction id.</summary>
 public class SmartOtpPendingException : AuthenticationException
 {
@@ -174,11 +187,33 @@ public static class ServerErrorCode
     public const int SecuritiesInfoNeedsOneOf = 504208;
     public const int SecuritiesSummaryNeedsSymbolXorIndex = 504209;
 
+    // Names below follow the "msg" text of the server error-code-mapping.json (FastConnect.Consumer.Api); the meaning is not
+    // confirmed by the server team. 401106-401108 and 500100/500101 can mean something else on FastConnect.Data.Api and the
+    // trading APIs. For 500100 and 500101 the Vietnamese "msg_vi" differs in meaning from "msg"
+    // (msg_vi says an internal error at the trading engine / at the order router; msg says token verification failed),
+    // so branch on the number plus the API, not on the name alone.
+    // 401106-401108 are also refresh failures that need a new OTP (see Constants.RefreshReauthCodes).
+    // These six are in the table behind IsKnown (an unknown code never errors; knowing a code does not change how an
+    // error is mapped or retried).
+    /// <summary>401106: "Invalid token type: expected refresh token."</summary>
+    public const int RefreshTokenWrongType = 401106;
+    /// <summary>401107: "Refresh token missing jti claim."</summary>
+    public const int RefreshTokenMissingJti = 401107;
+    /// <summary>401108: "Refresh token missing key_id claim."</summary>
+    public const int RefreshTokenMissingKeyId = 401108;
+    /// <summary>499: "Request cancelled".</summary>
+    public const int RequestCancelled = 499;
+    /// <summary>500100: msg "Token verification failed: client_id mismatch." (msg_vi differs, see the note above).</summary>
+    public const int TokenClientIdMismatch = 500100;
+    /// <summary>500101: msg "Token verification failed: scopes claim missing." (msg_vi differs, see the note above).</summary>
+    public const int TokenScopesClaimMissing = 500101;
+
     private static readonly HashSet<int> Known =
     [
         400101, 400102, 400103, 400104, 400171, 401100, 401101, 401102, 401103, 401104, 401105,
         401113, 401114, 401115, 401116, 403100, 401006, 401008, 401013, 400107, 400111,
         400006, 400202, 400208, 400210, 400213, 504207, 504208, 504209,
+        401106, 401107, 401108, 499, 500100, 500101,
     ];
 
     public static bool IsKnown(int code) => Known.Contains(code);
