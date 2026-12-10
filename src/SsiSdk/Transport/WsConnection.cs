@@ -13,6 +13,12 @@ internal interface IWsConnection : IAsyncDisposable
     /// <summary>The next text frame, or null when the peer closed the socket.</summary>
     Task<string?> ReceiveAsync(CancellationToken ct);
 
+    /// <summary>
+    /// The code and reason of the close frame <see cref="ReceiveAsync"/> saw (null before that, or when the socket
+    /// dropped without one). A default member, so connections that do not track it keep compiling.
+    /// </summary>
+    CloseInfo? CloseInfo => null;
+
     Task CloseAsync();
 }
 
@@ -32,8 +38,11 @@ internal sealed class ClientWebSocketConnection : IWsConnection
 {
     private readonly ClientWebSocket _ws;
     private readonly byte[] _buffer = new byte[8192];
+    private volatile CloseInfo? _closeInfo;
 
     private ClientWebSocketConnection(ClientWebSocket ws) => _ws = ws;
+
+    public CloseInfo? CloseInfo => _closeInfo;
 
     public static async Task<IWsConnection> ConnectAsync(
         Uri uri, IReadOnlyDictionary<string, string> headers, Config config, CancellationToken ct)
@@ -72,7 +81,11 @@ internal sealed class ClientWebSocketConnection : IWsConnection
         while (true)
         {
             var result = await _ws.ReceiveAsync(_buffer, ct);
-            if (result.MessageType == WebSocketMessageType.Close) return null;
+            if (result.MessageType == WebSocketMessageType.Close)
+            {
+                _closeInfo = new CloseInfo(result.CloseStatus is { } status ? (int)status : 0, result.CloseStatusDescription);
+                return null;
+            }
             message.Write(_buffer, 0, result.Count);
             if (result.EndOfMessage) return Encoding.UTF8.GetString(message.GetBuffer(), 0, (int)message.Length);
         }

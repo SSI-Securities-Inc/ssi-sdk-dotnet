@@ -12,16 +12,24 @@ public sealed record RateLimitInfo(int? Limit, int? Remaining);
 internal sealed class RestClient : IDisposable
 {
     private static readonly Logger Log = new("ssi_sdk.transport.rest");
+    private const string HeaderAcceptLanguage = "Accept-Language";
 
     private readonly Config _config;
     private readonly RateLimiter _rateLimiter;
     private readonly HttpClient _httpClient;
     private readonly object _lock = new();
+    private readonly Func<TimeSpan, CancellationToken, Task> _delay;
+    private readonly Func<double> _jitter;
     private string _authHeader = string.Empty;
 
-    public RestClient(Config config, HttpMessageHandler? handler = null)
+    /// <param name="delayFn">Test hook: replaces the real wait between retries. Null uses <see cref="Task.Delay(TimeSpan, CancellationToken)"/>.</param>
+    /// <param name="jitterFn">Test hook: random value in [0, 1] for the backoff jitter (not a security value). Null uses <see cref="Random.Shared"/>.</param>
+    public RestClient(Config config, HttpMessageHandler? handler = null,
+        Func<TimeSpan, CancellationToken, Task>? delayFn = null, Func<double>? jitterFn = null)
     {
         _config = config;
+        _delay = delayFn ?? Task.Delay;
+        _jitter = jitterFn ?? (() => Random.Shared.NextDouble());
         _rateLimiter = new RateLimiter(config.RateLimitPerSecond);
         Logger.SetLevelFromString(config.LogLevel);
 
@@ -41,6 +49,8 @@ internal sealed class RestClient : IDisposable
         _httpClient.DefaultRequestHeaders.TryAddWithoutValidation(Constants.HeaderAccept, Constants.ContentTypeJson);
         _httpClient.DefaultRequestHeaders.TryAddWithoutValidation(Constants.HeaderUserAgent,
             string.IsNullOrWhiteSpace(config.UserAgent) ? Constants.DefaultUserAgent : config.UserAgent);
+        if (config.AcceptLanguage is { Length: > 0 } language)
+            _httpClient.DefaultRequestHeaders.TryAddWithoutValidation(HeaderAcceptLanguage, language);
     }
 
     public Config Config => _config;
@@ -67,8 +77,11 @@ internal sealed class RestClient : IDisposable
     }
 
     /// <summary>
-    /// Sends a request. Only GET is replayed on timeout (override with <paramref name="retry"/>);
-    /// 429 is waited out for replayable requests only.
+    /// Sends a request. Only GET (and HEAD) is replayed: on timeout, on HTTP 502/503/504 and on a connection error,
+    /// up to <see cref="Config.MaxGetRetries"/> times in total (see <see cref="GetRetryPolicy"/>). Other methods are
+    /// never replayed on 502/503/504 or a connection error; they replay on timeout only when
+    /// <paramref name="retry"/> is true. A GET can be switched off per call with <c>retry: false</c>.
+    /// 429 is waited out for replayable requests only, and is not counted in the retry budget.
     /// </summary>
     public async Task<JsonElement> RequestAsync(
         HttpMethod method, string path,
@@ -79,9 +92,11 @@ internal sealed class RestClient : IDisposable
         bool? retry = null)
     {
         var url = Route(path);
-        var replayable = retry ?? method == HttpMethod.Get;
+        var safeMethod = GetRetryPolicy.IsSafeMethod(method);
+        var replayable = retry ?? safeMethod;
         Log.Debug($"[{method}] {path}");
 
+        var budget = new RetryBudget(safeMethod, _config.MaxGetRetries, _config.MaxRetries, _config.RetryDelayMs, _jitter);
         var rateAttempt = 0;
         while (true)
         {
@@ -89,7 +104,7 @@ internal sealed class RestClient : IDisposable
             try
             {
                 return replayable
-                    ? await WithTimeoutRetryAsync(url, method, path, queryParams, jsonBody, headers, ct).ConfigureAwait(false)
+                    ? await WithRetryAsync(url, method, path, queryParams, jsonBody, headers, safeMethod, budget, ct).ConfigureAwait(false)
                     : await DoRequestAsync(url, method, path, queryParams, jsonBody, headers, ct).ConfigureAwait(false);
             }
             catch (RateLimitException ex)
@@ -104,24 +119,37 @@ internal sealed class RestClient : IDisposable
         }
     }
 
-    private async Task<JsonElement> WithTimeoutRetryAsync(
+    /// <summary>
+    /// Replays a failed attempt while the <paramref name="budget"/> allows. Every replay is a brand-new request built
+    /// by <see cref="DoRequestAsync"/> (current token, same headers), waits without holding a lock, and takes a rate
+    /// limiter token like a normal request. When the budget is spent the error of the LAST attempt is rethrown unchanged.
+    /// </summary>
+    private async Task<JsonElement> WithRetryAsync(
         string url, HttpMethod method, string path,
         IEnumerable<KeyValuePair<string, string>>? queryParams, object? jsonBody,
-        Dictionary<string, string>? headers, CancellationToken ct)
+        Dictionary<string, string>? headers, bool safeMethod, RetryBudget budget, CancellationToken ct)
     {
-        var maxRetries = Math.Max(0, _config.MaxRetries);
-        for (var attempt = 0; ; attempt++)
+        while (true)
         {
             try
             {
                 return await DoRequestAsync(url, method, path, queryParams, jsonBody, headers, ct).ConfigureAwait(false);
             }
-            catch (TaskCanceledException) when (!ct.IsCancellationRequested)
+            catch (Exception ex) when (GetRetryPolicy.Classify(ex, safeMethod, ct) is not null)
             {
-                if (attempt >= maxRetries) throw;
-                var delayMs = _config.RetryDelayMs * Math.Pow(2, attempt);
-                await Task.Delay(TimeSpan.FromMilliseconds(delayMs), ct).ConfigureAwait(false);
+                var cause = GetRetryPolicy.Classify(ex, safeMethod, ct)!.Value;
+                var wait = budget.TryTake(cause);
+                if (wait is null) throw;
+                var what = cause.Kind switch
+                {
+                    RetryKind.ServerStatus => $"HTTP {cause.Status}",
+                    RetryKind.Timeout => "timeout",
+                    _ => "connection error",
+                };
+                Log.Warn($"{method} retry {budget.Used}/{budget.MaxTotal} after {what}: waiting {wait} ms");
+                await _delay(TimeSpan.FromMilliseconds(wait.Value), ct).ConfigureAwait(false);
             }
+            await _rateLimiter.AcquireAsync(ct).ConfigureAwait(false);
         }
     }
 
@@ -185,11 +213,16 @@ internal sealed class RestClient : IDisposable
         return new RateLimitInfo(limit, remaining);
     }
 
-    private static long? RateWait(RateLimitException error, int attempt)
+    /// <summary>Largest shift of the 429 default wait: 1000 ms * 2^30 still fits a long and is far above the 30 s limit.</summary>
+    private const int MaxRateWaitExponent = 30;
+
+    internal static long? RateWait(RateLimitException error, int attempt)
     {
+        // Clamp BEFORE the shift: a C# long shift uses only the low 6 bits of the count, so attempt 64 would wrap to 0 and
+        // a negative attempt would give a negative wait.
         var wait = error.RetryAfterMs is > 0
             ? error.RetryAfterMs.Value
-            : Constants.RateLimitDefaultWaitMs * (1L << attempt);
+            : Constants.RateLimitDefaultWaitMs * (1L << Math.Clamp(attempt, 0, MaxRateWaitExponent));
         return wait <= Constants.RateLimitMaxWaitMs ? wait : null;
     }
 
@@ -243,6 +276,8 @@ internal sealed class RestClient : IDisposable
         {
             if (code is int c && Constants.SmartOtpTerminalCodes.Contains(c))
                 return new SmartOtpRejectedException(message, shown, status, dict, headers);
+            if (status == 403)
+                return new ForbiddenException(message, shown, status, dict, null, headers);
             return new AuthenticationException(message, shown, status, dict, null, headers);
         }
         if (status == Constants.HttpStatusConflict)

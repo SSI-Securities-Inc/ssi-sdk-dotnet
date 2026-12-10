@@ -8,6 +8,9 @@ internal static class PM
     /// <summary>The first of the named fields that is present, as a decimal; absent or blank gives 0.</summary>
     public static decimal D(JsonElement el, params string[] names) => Converter.ToDecimal(Converter.Pick(el, names));
 
+    /// <summary>True when one of the named fields is present with a number (or numeric text); null, blank, absent or unparseable give false.</summary>
+    public static bool Has(JsonElement el, params string[] names) => Converter.ToDecimalOrNull(Converter.Pick(el, names)) is not null;
+
     public static int I(JsonElement el, params string[] names) => Converter.ToInt(Converter.Pick(el, names));
 
     public static string S(JsonElement el, string name) => Converter.ToStr(Converter.GetProp(el, name));
@@ -30,12 +33,23 @@ internal static class PM
     }
 }
 
+/// <summary>
+/// Equity cash balance. Five fields (<see cref="InterestLoan"/>, <see cref="OverdueFeeLoan"/>, <see cref="AdvanceCashT0"/>,
+/// <see cref="AdvanceCashT1"/>, <see cref="Dividend"/>) have no counterpart in the server's cash source, so for equity
+/// accounts the server currently sends them as <c>null</c> (or leaves them out). The SDK reads such a field as 0, which
+/// looks the same as a real 0: check the matching <c>Has...</c> flag (<see cref="HasInterestLoan"/>,
+/// <see cref="HasOverdueFeeLoan"/>, <see cref="HasAdvanceCashT0"/>, <see cref="HasAdvanceCashT1"/>,
+/// <see cref="HasDividend"/>) to tell "0" from "not provided". A flag is set per response (true only when the response
+/// carried a number for that field), never by account type.
+/// </summary>
 public sealed class EquityAccountBalance
 {
     public string AccountNo { get; set; } = string.Empty;
     public decimal AccountBalance { get; set; }
     public decimal TotalDebt { get; set; }
+    /// <summary>0 when the server sends no value; see <see cref="HasInterestLoan"/>.</summary>
     public decimal InterestLoan { get; set; }
+    /// <summary>0 when the server sends no value; see <see cref="HasOverdueFeeLoan"/>.</summary>
     public decimal OverdueFeeLoan { get; set; }
     public decimal Withdrawable { get; set; }
     public decimal OnHoldCash { get; set; }
@@ -47,10 +61,24 @@ public sealed class EquityAccountBalance
     public decimal BuyT0 { get; set; }
     public decimal BuyT1 { get; set; }
     public decimal BuyT2 { get; set; }
+    /// <summary>0 when the server sends no value; see <see cref="HasAdvanceCashT0"/>.</summary>
     public decimal AdvanceCashT0 { get; set; }
+    /// <summary>0 when the server sends no value; see <see cref="HasAdvanceCashT1"/>.</summary>
     public decimal AdvanceCashT1 { get; set; }
     public decimal HoldSubscription { get; set; }
+    /// <summary>0 when the server sends no value; see <see cref="HasDividend"/>.</summary>
     public decimal Dividend { get; set; }
+
+    /// <summary>True when the response carried a number for <c>interestLoan</c>; false means "not provided" (the value is 0).</summary>
+    public bool HasInterestLoan { get; init; }
+    /// <summary>True when the response carried a number for <c>overdueFeeLoan</c>; false means "not provided" (the value is 0).</summary>
+    public bool HasOverdueFeeLoan { get; init; }
+    /// <summary>True when the response carried a number for <c>advancedCashT0</c>; false means "not provided" (the value is 0).</summary>
+    public bool HasAdvanceCashT0 { get; init; }
+    /// <summary>True when the response carried a number for <c>advancedCashT1</c>; false means "not provided" (the value is 0).</summary>
+    public bool HasAdvanceCashT1 { get; init; }
+    /// <summary>True when the response carried a number for <c>dividend</c>; false means "not provided" (the value is 0).</summary>
+    public bool HasDividend { get; init; }
 
     internal static EquityAccountBalance FromJson(JsonElement el)
     {
@@ -75,6 +103,11 @@ public sealed class EquityAccountBalance
             AdvanceCashT1 = PM.D(el, "advancedCashT1", "advanceCashT1"),
             HoldSubscription = PM.D(el, "holdSubscription"),
             Dividend = PM.D(el, "dividend"),
+            HasInterestLoan = PM.Has(el, "interestLoan"),
+            HasOverdueFeeLoan = PM.Has(el, "overdueFeeLoan"),
+            HasAdvanceCashT0 = PM.Has(el, "advancedCashT0", "advanceCashT0"),
+            HasAdvanceCashT1 = PM.Has(el, "advancedCashT1", "advanceCashT1"),
+            HasDividend = PM.Has(el, "dividend"),
         };
     }
 }
@@ -150,6 +183,22 @@ public sealed class EquityPosition
     public int SellableQuantity { get; set; }
     public int RestrictedQuantity { get; set; }
 
+    // The int quantities above clamp at int.MaxValue; these carry the exact 64-bit value (null or missing gives 0).
+    public long QuantityLong { get; set; }
+    public long BlockQuantityLong { get; set; }
+    public long DividendQuantityLong { get; set; }
+    public long BuyingQuantityLong { get; set; }
+    public long BoughtQuantityLong { get; set; }
+    public long SellingQuantityLong { get; set; }
+    public long SoldQuantityLong { get; set; }
+    public long T1SellQuantityLong { get; set; }
+    public long T2SellQuantityLong { get; set; }
+    public long T1BuyQuantityLong { get; set; }
+    public long T2BuyQuantityLong { get; set; }
+    public long MortgageQuantityLong { get; set; }
+    public long SellableQuantityLong { get; set; }
+    public long RestrictedQuantityLong { get; set; }
+
     internal static EquityPosition FromJson(JsonElement el) => new()
     {
         AccountNo = Converter.ToStr(Converter.GetProp(el, "accountNo")),
@@ -169,6 +218,20 @@ public sealed class EquityPosition
         MortgageQuantity = Converter.ToInt(Converter.GetProp(el, "mortgageQuantity")),
         SellableQuantity = Converter.ToInt(Converter.GetProp(el, "sellableQuantity")),
         RestrictedQuantity = Converter.ToInt(Converter.GetProp(el, "restrictedQuantity")),
+        QuantityLong = Converter.ToInt64(Converter.GetProp(el, "quantity")),
+        BlockQuantityLong = Converter.ToInt64(Converter.GetProp(el, "blockQuantity")),
+        DividendQuantityLong = Converter.ToInt64(Converter.GetProp(el, "dividendQuantity")),
+        BuyingQuantityLong = Converter.ToInt64(Converter.GetProp(el, "buyingQuantity")),
+        BoughtQuantityLong = Converter.ToInt64(Converter.GetProp(el, "boughtQuantity")),
+        SellingQuantityLong = Converter.ToInt64(Converter.GetProp(el, "sellingQuantity")),
+        SoldQuantityLong = Converter.ToInt64(Converter.GetProp(el, "soldQuantity")),
+        T1SellQuantityLong = Converter.ToInt64(Converter.GetProp(el, "t1SellQuantity")),
+        T2SellQuantityLong = Converter.ToInt64(Converter.GetProp(el, "t2SellQuantity")),
+        T1BuyQuantityLong = Converter.ToInt64(Converter.GetProp(el, "t1BuyQuantity")),
+        T2BuyQuantityLong = Converter.ToInt64(Converter.GetProp(el, "t2BuyQuantity")),
+        MortgageQuantityLong = Converter.ToInt64(Converter.GetProp(el, "mortgageQuantity")),
+        SellableQuantityLong = Converter.ToInt64(Converter.GetProp(el, "sellableQuantity")),
+        RestrictedQuantityLong = Converter.ToInt64(Converter.GetProp(el, "restrictedQuantity")),
     };
 
     internal static List<EquityPosition> FromJsonArray(JsonElement? el) =>
@@ -188,6 +251,11 @@ public sealed class DerivativePosition
     public decimal FloatingPL { get; set; }
     public decimal TradingPL { get; set; }
 
+    // Long, Short and Net above clamp at int.MaxValue; these carry the exact 64-bit value (null or missing gives 0).
+    public long LongLong { get; set; }
+    public long ShortLong { get; set; }
+    public long NetLong { get; set; }
+
     internal static DerivativePosition FromJson(JsonElement el, string accountNo = "") => new()
     {
         AccountNo = Converter.ToOptStr(Converter.GetProp(el, "accountNo")) ?? accountNo,
@@ -200,6 +268,9 @@ public sealed class DerivativePosition
         TradePrice = PM.D(el, "tradePrice"),
         FloatingPL = PM.D(el, "floatingPL"),
         TradingPL = PM.D(el, "tradingPL"),
+        LongLong = Converter.ToInt64(Converter.GetProp(el, "long")),
+        ShortLong = Converter.ToInt64(Converter.GetProp(el, "short")),
+        NetLong = Converter.ToInt64(Converter.GetProp(el, "net")),
     };
 
     internal static List<DerivativePosition> FromJsonArray(JsonElement? el, string accountNo = "") =>
@@ -288,6 +359,15 @@ public sealed class Order
     public string ModifyTime { get; set; } = string.Empty;
     public string Message { get; set; } = string.Empty;
 
+    /// <summary><see cref="Quantity"/> without the int clamp (<see cref="Quantity"/> stops at <see cref="int.MaxValue"/>). Missing or null is 0.</summary>
+    public long QuantityLong { get; set; }
+
+    /// <summary><see cref="FilledQuantity"/> without the int clamp. Missing or null is 0.</summary>
+    public long FilledQuantityLong { get; set; }
+
+    /// <summary><see cref="CancelQuantity"/> without the int clamp. Missing or null is 0.</summary>
+    public long CancelQuantityLong { get; set; }
+
     private static readonly string[] OrderTypes =
         [SsiSdk.OrderType.ATO, SsiSdk.OrderType.ATC, SsiSdk.OrderType.LO, SsiSdk.OrderType.MTL, SsiSdk.OrderType.MP,
          SsiSdk.OrderType.MOK, SsiSdk.OrderType.MAK, SsiSdk.OrderType.PLO];
@@ -336,6 +416,9 @@ public sealed class Order
             InputTime = PM.S(el, "inputTime"),
             ModifyTime = PM.S(el, "modifiedTime"),
             Message = PM.S(el, "message"),
+            QuantityLong = Converter.ToInt64(Converter.GetProp(el, "quantity")),
+            FilledQuantityLong = Converter.ToInt64(Converter.Pick(el, "filledQty", "filledQuantity")),
+            CancelQuantityLong = Converter.ToInt64(Converter.Pick(el, "cancelQty", "cancelQuantity")),
         };
     }
 }

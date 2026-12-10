@@ -89,7 +89,26 @@ internal static partial class Validate
         var expected = timeRequired ? "YYYY/MM/DD HH:MM:SS"
             : allowTime ? "YYYY/MM/DD HH:MM:SS or YYYY/MM/DD"
             : "YYYY/MM/DD";
-        throw new ValidationException($"{fieldName} must be formatted {expected}, got '{value}'");
+        throw new ValidationException($"{fieldName} must be formatted {expected}, got '{EchoSafe(value)}'");
+    }
+
+    private const int EchoMaxLength = 32;
+
+    /// <summary>
+    /// A caller-supplied value made safe to echo in an error message: at most 32 characters (then "..."), and every
+    /// character outside printable ASCII (0x20-0x7e: control characters, line breaks, non-ASCII) becomes '?'. Same
+    /// rule as the node and python SDKs. A non-string value is not echoed, only its type name.
+    /// </summary>
+    internal static string EchoSafe(object? value)
+    {
+        if (value is not string text)
+            return value is null ? "null" : "a " + value.GetType().Name;
+        var cut = text.Length > EchoMaxLength ? text[..EchoMaxLength] : text;
+        var sb = new System.Text.StringBuilder(cut.Length + 3);
+        foreach (var c in cut)
+            sb.Append(c is >= ' ' and <= '~' ? c : '?');
+        if (text.Length > EchoMaxLength) sb.Append("...");
+        return sb.ToString();
     }
 
     /// <summary>Both dates well formed, from &lt;= to, optional span cap in days.</summary>
@@ -98,7 +117,7 @@ internal static partial class Validate
         var start = ParseDateArg(from, "from", allowTime, timeRequired);
         var end = ParseDateArg(to, "to", allowTime, timeRequired);
         if (start > end)
-            throw new ValidationException($"from must not be after to ({from} > {to})");
+            throw new ValidationException($"from must not be after to ({EchoSafe(from)} > {EchoSafe(to)})");
         if (maxDays is not null && end - start > TimeSpan.FromDays(maxDays.Value))
             throw new ValidationException($"date range must not exceed {maxDays} days");
     }

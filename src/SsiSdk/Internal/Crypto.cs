@@ -15,7 +15,10 @@ internal static class Crypto
         0x00, 0x04, 0x20,
     ];
 
-    /// <summary>RSA PKCS#1 v1.5 / SHA-256 signature, as hex (REST) or base64 (trading WebSocket).</summary>
+    /// <summary>
+    /// RSA PKCS#1 v1.5 / SHA-256 signature, as hex (REST, and the trading WebSocket in its default "auto" mode or "hex")
+    /// or base64 (trading WebSocket only when <c>TradingWsOptions.SignatureEncoding</c> is set to "base64").
+    /// </summary>
     public static string Sign(string data, string privateKeyBase64, string encoding = "hex")
     {
         if (encoding != "hex" && encoding != "base64")

@@ -120,7 +120,7 @@ public static class StreamingType
     public const string Order = "orderEvent";
     public const string OrderMatch = "orderMatchEvent";
     public const string Portfolio = "clientPortfolioEvent";
-    public const string FCOOrder = "fcoOrderEvent";
+    public const string FCOOrder = "fcoEvent";
 }
 
 public static class FCOType
