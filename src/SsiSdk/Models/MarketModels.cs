@@ -59,6 +59,51 @@ public sealed class OhlcData
     internal static List<OhlcData> FromRows(IEnumerable<JsonElement> rows) => rows.Select(FromJson).ToList();
 }
 
+/// <summary>
+/// Optional limits for one call of the OHLC download methods. A null property keeps the default
+/// (<see cref="MaxFileBytes"/> 2 GiB, <see cref="MaxRequests"/> 60, <see cref="FileDeadline"/> 30 minutes).
+/// A value that is not positive (or a <see cref="FileDeadline"/> above about 24 days) is a ValidationException.
+/// </summary>
+public sealed class OhlcDownloadOptions
+{
+    /// <summary>Largest size of one file in bytes. Default 2 GiB.</summary>
+    public long? MaxFileBytes { get; init; }
+
+    /// <summary>Most GET data/file requests the call may need (1m splits a range in 2-month pieces). Default 60.</summary>
+    public int? MaxRequests { get; init; }
+
+    /// <summary>Total time allowed for ONE file, retries included; running out is a final error, never retried. Default 30 minutes.</summary>
+    public TimeSpan? FileDeadline { get; init; }
+}
+
+/// <summary>
+/// One OHLC Parquet file written by the download methods (or already present and skipped).
+/// It never holds the download link, the file token or any server header.
+/// </summary>
+public sealed class OhlcFile
+{
+    /// <summary>Absolute path of the file (canonical, inside the destination directory).</summary>
+    public string Path { get; set; } = string.Empty;
+
+    /// <summary>Upper-case symbol.</summary>
+    public string Symbol { get; set; } = string.Empty;
+
+    /// <summary>"1m", "15m" or "1d" (see <see cref="SsiSdk.Timeframe"/>).</summary>
+    public string Timeframe { get; set; } = string.Empty;
+
+    /// <summary>First day the FILE covers (not the range that was asked for). Null for the 1d history file.</summary>
+    public DateOnly? PeriodStart { get; set; }
+
+    /// <summary>Last day the FILE covers (1m: the Sunday of the week, 15m: the last day of the month). Null for the 1d history file.</summary>
+    public DateOnly? PeriodEnd { get; set; }
+
+    /// <summary>Bytes written, or the size of the existing file when <see cref="AlreadyExisted"/>.</summary>
+    public long SizeBytes { get; set; }
+
+    /// <summary>True when the file was already there and skipped (overwrite was false), false when it was just downloaded.</summary>
+    public bool AlreadyExisted { get; set; }
+}
+
 public sealed class MarketIndexes
 {
     public string Index { get; set; } = string.Empty;

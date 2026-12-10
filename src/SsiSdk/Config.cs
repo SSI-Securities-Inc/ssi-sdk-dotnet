@@ -1,6 +1,6 @@
 namespace SsiSdk;
 
-public sealed class Config
+public sealed partial class Config
 {
     private string _apiUrl = Constants.DefaultApiUrl;
     private string _streamingUrl = Constants.DefaultStreamingUrl;
@@ -141,6 +141,46 @@ public sealed class Config
             throw new ValidationException(
                 $"AcceptLanguage must be a short language tag (ASCII letters, digits and '-', at most {MaxLanguageTagLength} characters)");
         return value;
+    }
+
+    private const int MaxDownloadHosts = 16;
+    private const int MaxDownloadHostLength = 255;
+    private IReadOnlyList<string> _downloadHosts = [];
+
+    [System.Text.RegularExpressions.GeneratedRegex(
+        @"\A(?:[A-Za-z0-9](?:[A-Za-z0-9.\-]*[A-Za-z0-9])?|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?\z")]
+    private static partial System.Text.RegularExpressions.Regex DownloadHostRegex();
+
+    /// <summary>
+    /// Hosts, besides the host of <see cref="ApiUrl"/>, that may receive an OHLC file download request (and with it the
+    /// access token). Each entry is <c>host</c> (port 443) or <c>host:port</c>: ASCII, no scheme, path, user info,
+    /// spaces or control characters; at most 16 entries. An IP literal is accepted for a download link only when it is
+    /// listed here. Default: empty. A bad value throws <see cref="ValidationException"/> when assigned (the message does
+    /// not repeat the value). Null is treated as empty. The list is copied on assignment.
+    /// </summary>
+    public IReadOnlyList<string> DownloadHosts
+    {
+        get => _downloadHosts;
+        set => _downloadHosts = ValidateDownloadHosts(value);
+    }
+
+    private static IReadOnlyList<string> ValidateDownloadHosts(IReadOnlyList<string>? value)
+    {
+        if (value is null || value.Count == 0) return [];
+        if (value.Count > MaxDownloadHosts)
+            throw new ValidationException($"DownloadHosts can hold at most {MaxDownloadHosts} entries");
+        var copy = new string[value.Count];
+        for (var i = 0; i < copy.Length; i++)
+        {
+            var entry = value[i];
+            if (entry is null || entry.Length > MaxDownloadHostLength || !DownloadHostRegex().IsMatch(entry)
+                || !Uri.TryCreate("https://" + entry + "/", UriKind.Absolute, out var uri)
+                || uri.Port is < 1 or > 65535 || uri.UserInfo.Length > 0 || uri.AbsolutePath != "/")
+                throw new ValidationException(
+                    "DownloadHosts entries must be 'host' or 'host:port' (ASCII, no scheme, path, user info or spaces)");
+            copy[i] = entry;
+        }
+        return Array.AsReadOnly(copy);
     }
 
     /// <summary>Reconnect streaming sockets automatically (default true).</summary>
